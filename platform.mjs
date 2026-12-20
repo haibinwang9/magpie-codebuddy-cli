@@ -421,7 +421,9 @@ export function codebuddyLaunchArgs({
     '--acp-transport',
     'stdio',
     '--tools',
-    isNonEmptyString(tools) ? tools : 'default',
+    // An explicit empty string disables every built-in tool, so only the
+    // client's tools (through the MCP bridge) remain available.
+    tools === '' ? '' : (isNonEmptyString(tools) ? tools : 'default'),
   ]
 
   if (sessionPersistence === false) {

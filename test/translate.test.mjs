@@ -217,6 +217,17 @@ test("history is trimmed from the oldest end and says so", () => {
   assert.match(rendered, /message number 39/)
 })
 
+test("a newest message larger than the budget is clipped, not dropped", () => {
+  const rendered = renderHistory([
+    { role: "user", content: "older context" },
+    { role: "assistant", content: [{ type: "text", text: "z".repeat(20_000) }] },
+  ], 10_000)
+  assert.ok(rendered.length < 10_200, "stays near the budget")
+  assert.match(rendered, /earlier conversation omitted/)
+  assert.match(rendered, /Assistant: z+z/)
+  assert.match(rendered, /rest of this message omitted/)
+})
+
 test("an empty history renders as nothing", () => {
   assert.equal(renderHistory([]), "")
 })

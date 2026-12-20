@@ -366,7 +366,8 @@ function toolNameOf(request) {
  * Two kinds arrive. A request for `DeferExecuteTool` naming a tool of this
  * bridge's MCP server is the client's own tool, and allowing it is the point of
  * the plugin. Other requests run in the plugin host's working directory and
- * follow the caller's allowNative policy (enabled by default by handleMessages).
+ * follow the caller's allowNative policy (off by default; enable with
+ * CODEBUDDY_BRIDGE_NATIVE_TOOLS=1).
  */
 export function decidePermission({ options, toolCall }, { allowNative = false } = {}) {
   const list = Array.isArray(options) ? options : []
@@ -578,6 +579,29 @@ function sseEvent(event, data) {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 }
 
+// DeepSeek on CodeBuddy CLI streams function calls as DSML markup in the text
+// channel (e.g. `<｜DSML｜ calls>` / `<｜DSML｜ invoke name="Bash">`). Magpie's
+// gateway turns that markup into tool_use blocks. The model puts a blank line
+// (`\n\n`) before the markup; if that blank text is forwarded as its own text
+// block, it survives the gateway's DSML extraction and breaks the client's
+// grouping of thought and tool call.
+const DSML_START = /^<\s*[|｜][|\s｜]*DSML/i
+const DSML_TAG = /^<\s*(?:tool_calls?|function_calls?|invoke\b|parameter\b)/i
+const DSML_WORDS = ["dsml", "tool_call", "tool_calls", "function_call", "function_calls", "invoke", "parameter"]
+function isDsmlStart(text) {
+  return !text.startsWith("<") ? false : DSML_START.test(text) || DSML_TAG.test(text)
+}
+function couldBeDsmlPrefix(text) {
+  if (!text.startsWith("<")) return false
+  if (DSML_START.test(text) || DSML_TAG.test(text)) return "complete"
+  // The bars may double up (`<｜｜DSML｜` or `<｜DSML｜`) and the tag may stream
+  // in pieces.
+  const word = text.slice(1).replace(/^[|｜\s]+/, "").replace(/[|｜\s]+$/, "").toLowerCase()
+  if (!word) return "partial"
+  if (!/^[a-z_]+$/.test(word)) return false
+  return DSML_WORDS.some((t) => t.startsWith(word)) ? "partial" : false
+}
+
 /**
  * One Anthropic streaming response for one turn.
  *
@@ -596,6 +620,8 @@ function anthropicStream(session, turn, body, msgId, signal) {
   let abortHandler = null
   let emittedOutput = 0
   let emittedThinking = 0
+  let pendingWhitespace = ""
+  let pendingText = ""
   const model = body.model
 
   const usage = () =>
@@ -735,10 +761,60 @@ function anthropicStream(session, turn, body, msgId, signal) {
             throw new Error("CodeBuddy produced no output for too long")
           }
           if (event.type === "text") {
-            emitDelta("text", event.text)
+            // CodeBuddy emits a whitespace-only text chunk (usually "\n\n")
+            // before a tool call: either before the DSML markup the model
+            // streams as text, or before a tool-call event. Hold pure-whitespace
+            // chunks until real text arrives; drop them when DSML, a tool call
+            // or the end of the turn comes first. Whitespace followed by real
+            // prose is flushed so paragraph breaks survive.
+            const chunk = event.text ?? ""
+            if (pendingText) {
+              pendingText += chunk
+              const verdict = couldBeDsmlPrefix(pendingText)
+              if (verdict === "partial") continue
+              if (isDsmlStart(pendingText)) {
+                pendingWhitespace = "" // the blank line before DSML is transport noise
+                emitDelta("text", pendingText)
+              } else {
+                if (pendingWhitespace) {
+                  emitDelta("text", pendingWhitespace)
+                  pendingWhitespace = ""
+                }
+                emitDelta("text", pendingText)
+              }
+              pendingText = ""
+              continue
+            }
+            if (chunk && !chunk.trim()) {
+              pendingWhitespace += chunk
+              continue
+            }
+            if (pendingWhitespace) {
+              const verdict = couldBeDsmlPrefix(chunk)
+              if (verdict === "partial") {
+                pendingText = chunk
+                continue
+              }
+              if (isDsmlStart(chunk)) {
+                pendingWhitespace = ""
+                emitDelta("text", chunk)
+                continue
+              }
+              emitDelta("text", pendingWhitespace)
+              pendingWhitespace = ""
+            }
+            emitDelta("text", chunk)
             continue
           }
           if (event.type === "thinking") {
+            if (pendingText) {
+              emitDelta("text", pendingText)
+              pendingText = ""
+            }
+            if (pendingWhitespace) {
+              if (content.length > 0 || open) emitDelta("text", pendingWhitespace)
+              pendingWhitespace = ""
+            }
             // CodeBuddy's thought stream, which is what makes the wait visible.
             //
             // A gateway in front of this plugin drops thinking blocks unless the
@@ -751,12 +827,15 @@ function anthropicStream(session, turn, body, msgId, signal) {
             if (thinkingType === "disabled") continue
             const askedForThinking = thinkingType === "enabled" || thinkingType === "adaptive"
             if (askedForThinking) {
-              // Magpie holds untrusted reasoning until ordinary content begins.
-              // Only after a real thought arrives, emit one whitespace text block
-              // to release that hold. Empty text/pings do not release it. Keep
-              // nonstream responses and already-started answers unchanged.
+              // Older Magpie held untrusted reasoning until ordinary content
+              // began. Only after a real thought arrives, emit one whitespace
+              // text block to release that hold. Empty text/pings do not
+              // release it. That workaround leaves a leading space block in
+              // every assistant message, so it is off unless explicitly asked
+              // for with CODEBUDDY_BRIDGE_THINKING_LEAD=1. Keep nonstream
+              // responses and already-started answers unchanged.
               if (event.text && !open && content.length === 0 && body.stream !== false &&
-                  process.env.CODEBUDDY_BRIDGE_THINKING_LEAD !== "0") {
+                  process.env.CODEBUDDY_BRIDGE_THINKING_LEAD === "1") {
                 emitDelta("text", STREAM_THINKING_LEAD)
                 emittedOutput -= STREAM_THINKING_LEAD.length // not model output
               }
@@ -767,6 +846,8 @@ function anthropicStream(session, turn, body, msgId, signal) {
           if (event.type === "usage") continue
           if (event.type === "builtin-tool") continue
           if (event.type === "tool-call") {
+            pendingWhitespace = "" // a blank text block before a tool call is transport noise
+            pendingText = ""
             const call = event.call
             if (call.clientSeen) continue
             call.clientSeen = true
@@ -780,6 +861,11 @@ function anthropicStream(session, turn, body, msgId, signal) {
             return
           }
           if (event.type === "turn-end") {
+            if (pendingText) {
+              emitDelta("text", pendingText)
+              pendingText = ""
+            }
+            pendingWhitespace = ""
             const stopReason = STOP_REASON_MAP[event.stopReason] ?? "end_turn"
             stop(stopReason, true)
             detach()
@@ -787,6 +873,8 @@ function anthropicStream(session, turn, body, msgId, signal) {
             return
           }
           if (event.type === "turn-error") {
+            pendingText = ""
+            pendingWhitespace = ""
             closeBlock()
             send("error", {
               type: "error",
@@ -1032,14 +1120,17 @@ async function handleMessages(body, signal, bridge, authToken) {
   // its own process rather than the one running at the previous level.
   const normalized = { ...canonical, model: modelId }
   const tools = normalizeTools(normalized)
-  const allowNative = process.env.CODEBUDDY_BRIDGE_NATIVE_TOOLS !== "0"
+  // Native tools run inside the plugin host's cwd (not the client's project)
+  // and never reach the client as tool_use. Keep them off unless explicitly asked.
+  const allowNative = process.env.CODEBUDDY_BRIDGE_NATIVE_TOOLS === "1"
   const skipPermissions = process.env.CODEBUDDY_BRIDGE_SKIP_PERMISSIONS === "1"
   const cwd = process.cwd()
   const configuration = createHash("sha256").update(JSON.stringify({
     tools, allowNative, skipPermissions, cwd, cli: launchKey(), system: systemText(normalized),
   })).digest("hex")
   const account = accountKeyOf(authToken)
-  const spareKey = [account, modelId, effort || "-", configuration].join("\u0000")
+  const runKey = [account, modelId, effort || "-"].join("\u0000")
+  const spareKey = [runKey, configuration].join("\u0000")
   const convKey = spareKey + "\u0000" + conversationKey(canonical)
   const msgId = "msg_" + randomBytes(12).toString("hex")
   const { history, turn: lastMessage } = splitRequest(normalized)
@@ -1048,8 +1139,27 @@ async function handleMessages(body, signal, bridge, authToken) {
 
   const live = bridge.pool.peek(convKey)
   const results = toolResultsOf(normalized, bridge)
-  if (results.some(({ call }) => call && call.session !== live)) {
-    return jsonError(409, "this tool result belongs to a different account, model, or tool configuration")
+  const foreign = results.filter(({ call }) => call && call.session !== live)
+  if (foreign.length) {
+    const owner = foreign[0].call.session
+    const ownerKey = owner?.turn?.convKey
+    // A client may load more tools while a tool call is running (pi's deferred
+    // tool search does this). The held call still belongs to this turn, but its
+    // process was launched with the old tool schema and cannot adopt the new
+    // one. Retire that process and replay the transcript, including this tool
+    // result, on a session started for the new configuration. Only account,
+    // model and effort must still match; anything else stays a conflict.
+    const resumable = foreign.every(({ call }) => call.session === owner)
+      && results.every(({ call }) => !call || call.session === owner)
+      && owner?.alive && owner.turn && !owner.turn.finished && !owner.turn.streaming
+      && typeof ownerKey === "string"
+      && ownerKey.split("\u0000").slice(0, 3).join("\u0000") === runKey
+      && bridge.pool.peek(ownerKey) === owner
+    if (!resumable) {
+      return jsonError(409, "this tool result belongs to a different account, model, or tool configuration")
+    }
+    await bridge.retireTurn(owner.turn).catch(() => {})
+    results.length = 0
   }
 
   // A tool round for a turn that is still open on a live session.
@@ -1108,6 +1218,7 @@ async function handleMessages(body, signal, bridge, authToken) {
           // the client's tool is ever reached.
           permissionMode: "default",
           skipPermissions,
+          tools: allowNative ? 'default' : '',
         }),
         cwd,
         env: childEnv(authToken),
@@ -1123,7 +1234,7 @@ async function handleMessages(body, signal, bridge, authToken) {
     session.toolBridge = toolBridge
     // Client tools run on the client through DeferExecuteTool. Native tools run
     // in the plugin host's working directory, which need not be the client's
-    // project. Native tools are enabled by default; =0 disables them.
+    // project, so they stay off unless CODEBUDDY_BRIDGE_NATIVE_TOOLS=1.
     session.setPermissionDecider((request) => decidePermission(request, { allowNative }))
     const stop = session.stop.bind(session)
     session.stop = async () => {

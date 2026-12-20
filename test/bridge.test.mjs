@@ -139,6 +139,47 @@ test("new model or tool schema cannot inherit the previous session or spare", as
   assert.equal(new Set(sessions).size, 3)
 })
 
+test("a tool round survives more tools being added while the tool runs", async (t) => {
+  const { dir, launcher, record } = fakeLaunch({ prompts: [
+    { mcpCalls: [{ name: "lookup", arguments: {}, fold: false }] },
+    { text: ["replayed", " with new tools"] },
+  ] })
+  process.env.CODEBUDDY_PATH = launcher
+  const { CodeBuddyCliPlugin } = await import(`../index.mjs?tools-midturn=${Date.now()}`)
+  const hooks = await CodeBuddyCliPlugin()
+  t.after(async () => { await hooks.dispose(); delete process.env.CODEBUDDY_PATH; rmSync(dir, { recursive: true, force: true }) })
+  const body = { model: "codebuddy-cli/hy3", stream: true,
+    tools: [{ name: "lookup", input_schema: { type: "object" } }],
+    messages: [{ role: "user", content: "look up" }] }
+  const first = await ask(hooks, body)
+  assert.equal(stopOf(first.events), "tool_use", first.text)
+  const call = blocksOf(first.events).find((block) => block.type === "tool_use")
+  // The process replayed under the new configuration is a new fake process, so
+  // it reads the scenario again: let its first prompt answer instead of calling
+  // the tool a second time.
+  writeFileSync(join(dir, "scenario.json"), JSON.stringify({
+    recordPath: record, recordSessions: true, prompts: [{ text: ["replayed", " with new tools"] }],
+  }))
+  const added = { name: "schedule_task", input_schema: { type: "object", properties: { title: { type: "string" } } } }
+  const second = await ask(hooks, { ...body, tools: [...body.tools, added],
+    messages: [...body.messages, { role: "assistant", content: blocksOf(first.events) },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "loaded" }] }] })
+  assert.equal(second.status, 200, second.text)
+  const text = blocksOf(second.events).filter((block) => block.type === "text").map((block) => block.text).join("")
+  assert.equal(text, "replayed with new tools")
+  const records = readRecord(record)
+  const prompts = records.filter((row) => row.method === "session/prompt")
+  assert.equal(prompts.length, 2)
+  assert.notEqual(prompts[0].params.sessionId, prompts[1].params.sessionId)
+  const opened = records.find((row) => row.type === "session-opened" && row.sessionId === prompts[1].params.sessionId)
+  const server = opened.mcpServers[0]
+  const listed = await (await fetch(server.url, { method: "POST", headers: {
+    ...Object.fromEntries(server.headers.map(({ name, value }) => [name, value])), "Content-Type": "application/json",
+  }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) })).json()
+  assert.ok(listed.result.tools.some((tool) => tool.name === "schedule_task"),
+    "the replayed session must expose the tool added mid-turn")
+})
+
 test("a text turn streams through the plugin as Anthropic SSE", async (t) => {
   const { dir, launcher } = fakeLaunch({
     prompts: [{ text: ["Hello", " from", " the fake"], usage: { prompt_tokens: 12, completion_tokens: 5 } }],
@@ -176,11 +217,15 @@ test("one whitespace lead precedes thinking and survives omitted or merged histo
     thinking: ["pon", "dering"], text: [`answer${n}`],
   })) })
   process.env.CODEBUDDY_PATH = launcher
+  const oldLead = process.env.CODEBUDDY_BRIDGE_THINKING_LEAD
+  process.env.CODEBUDDY_BRIDGE_THINKING_LEAD = "1"
   const { CodeBuddyCliPlugin } = await import("../index.mjs")
   const hooks = await CodeBuddyCliPlugin()
   t.after(async () => {
     await hooks.dispose?.()
     delete process.env.CODEBUDDY_PATH
+    if (oldLead === undefined) delete process.env.CODEBUDDY_BRIDGE_THINKING_LEAD
+    else process.env.CODEBUDDY_BRIDGE_THINKING_LEAD = oldLead
     rmSync(dir, { recursive: true, force: true })
   })
 
@@ -209,10 +254,11 @@ test("one whitespace lead precedes thinking and survives omitted or merged histo
   assert.equal(new Set(prompts.map((row) => row.params.sessionId)).size, 1)
 })
 
-test("whitespace lead is optional and never added to a nonstream reply", async (t) => {
+test("whitespace lead is off by default and never added to a nonstream reply", async (t) => {
   const { dir, launcher } = fakeLaunch({ prompts: [{ thinking: ["pondering"], text: ["answer"] }] })
   process.env.CODEBUDDY_PATH = launcher
   const oldLead = process.env.CODEBUDDY_BRIDGE_THINKING_LEAD
+  delete process.env.CODEBUDDY_BRIDGE_THINKING_LEAD
   const { CodeBuddyCliPlugin } = await import("../index.mjs")
   const hooks = await CodeBuddyCliPlugin()
   t.after(async () => {
@@ -224,11 +270,10 @@ test("whitespace lead is optional and never added to a nonstream reply", async (
   })
   const body = { model: "codebuddy-cli/hy3", max_tokens: 100,
     thinking: { type: "enabled", budget_tokens: 1024 }, messages: [{ role: "user", content: "hi" }] }
-  process.env.CODEBUDDY_BRIDGE_THINKING_LEAD = "0"
   const first = await ask(hooks, { ...body, stream: true })
   assert.equal(first.status, 200)
   assert.deepEqual(blocksOf(first.events).map((block) => block.type), ["thinking", "text"])
-  delete process.env.CODEBUDDY_BRIDGE_THINKING_LEAD
+  process.env.CODEBUDDY_BRIDGE_THINKING_LEAD = "1"
   const loader = await hooks.auth.loader()
   const response = await loader.fetch("codebuddy-cli://local/v1/messages", {
     method: "POST", body: JSON.stringify({ ...body, stream: false }),
@@ -237,6 +282,48 @@ test("whitespace lead is optional and never added to a nonstream reply", async (
   const json = await response.json()
   assert.deepEqual(json.content.map((block) => block.type), ["thinking", "text"])
   assert.equal(json.content[1].text, "answer")
+})
+
+test("a blank line before DSML tool markup is dropped, not sent as a text block", async (t) => {
+  const { dir, launcher } = fakeLaunch({
+    prompts: [{ thinking: ["pondering"], text: ["\n\n", "<", "｜DSML｜", " calls>", "</", "｜DSML｜", " calls>"] }],
+  })
+  process.env.CODEBUDDY_PATH = launcher
+  const { CodeBuddyCliPlugin } = await import("../index.mjs")
+  const hooks = await CodeBuddyCliPlugin()
+  t.after(async () => {
+    await hooks.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const { status, events } = await ask(hooks, {
+    model: "codebuddy-cli/hy3", max_tokens: 100, stream: true,
+    thinking: { type: "enabled", budget_tokens: 1024 }, messages: [{ role: "user", content: "hi" }],
+  })
+  assert.equal(status, 200)
+  const blocks = blocksOf(events)
+  assert.deepEqual(blocks.map((block) => block.type), ["thinking", "text"])
+  assert.equal(blocks[1].text.startsWith("\n"), false, "the blank line before DSML must not survive")
+  assert.equal(blocks[1].text, "<｜DSML｜ calls></｜DSML｜ calls>")
+})
+
+test("a paragraph break inside a normal answer is kept", async (t) => {
+  const { dir, launcher } = fakeLaunch({
+    prompts: [{ text: ["first", "\n\n", "second"] }],
+  })
+  process.env.CODEBUDDY_PATH = launcher
+  const { CodeBuddyCliPlugin } = await import("../index.mjs")
+  const hooks = await CodeBuddyCliPlugin()
+  t.after(async () => {
+    await hooks.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const { status, events } = await ask(hooks, {
+    model: "codebuddy-cli/hy3", max_tokens: 100, stream: true, messages: [{ role: "user", content: "hi" }],
+  })
+  assert.equal(status, 200)
+  assert.equal(blocksOf(events).filter((block) => block.type === "text").map((block) => block.text).join(""), "first\n\nsecond")
 })
 
 test("without a thinking request the thought text is sent as the answer", async (t) => {
@@ -322,7 +409,6 @@ test("a client tool becomes tool_use, and its result is delivered to the model",
   const thinking = { type: "enabled", budget_tokens: 1024 }
   const first = await ask(hooks, { model: "codebuddy-cli/hy3", max_tokens: 200, stream: true, thinking, tools: [tool], messages })
   assert.equal(first.status, 200)
-  assert.equal(blocksOf(first.events)[0].text, " ")
   assert.equal(stopOf(first.events), "tool_use", "a tool call must end the response")
 
   const toolUse = blocksOf(first.events).find((block) => block.type === "tool_use")

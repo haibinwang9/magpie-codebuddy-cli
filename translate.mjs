@@ -257,9 +257,18 @@ export function renderHistory(messages, budget = HISTORY_TOTAL_BUDGET) {
   let omitted = false
   for (let index = blocks.length - 1; index >= 0; index--) {
     const block = blocks[index]
-    const size = block.text.length + block.role.length + 8
+    const prefixSize = block.role.length + 8
+    const size = block.text.length + prefixSize
     if (used + size > budget) {
       omitted = true
+      // An oversized newest message must still reach the replayed process:
+      // dropping it along with every older one would lose the whole context.
+      if (!kept.length) {
+        const room = Math.max(1, budget - prefixSize)
+        const note = "\n[... rest of this message omitted to fit the prompt budget ...]"
+        const text = room > note.length ? block.text.slice(0, room - note.length) + note : block.text.slice(0, room)
+        kept.unshift({ ...block, text })
+      }
       break
     }
     used += size

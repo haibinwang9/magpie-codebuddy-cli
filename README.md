@@ -170,12 +170,12 @@ magpie quota codebuddy-cli --json
 
 `disabled` 控制思考内容的转发，不保证关闭模型服务端的推理计算。
 
-默认启用 Magpie 思考缓冲兼容：流式响应首次收到真实思考、此前尚未输出正文时，先发送一个仅含 **一个 ASCII 空格** 的正文块，再持续发送思考。空字符串和 ping 无法触发 Magpie 0.1.3492 的放行逻辑。每个响应最多添加一次，非流式回复不添加，空格不计入模型输出用量。
+默认不发送前导空格正文，避免每条助手消息都多出一个空白文本块。如果使用的 Magpie 版本仍会扣住未信任的思考内容（长时间看不到思考），可启用旧版思考缓冲兼容：流式响应首次收到真实思考、此前尚未输出正文时，先发送一个仅含 **一个 ASCII 空格** 的正文块，再持续发送思考。空字符串和 ping 无法触发 Magpie 0.1.3492 的放行逻辑。每个响应最多添加一次，非流式回复不添加，空格不计入模型输出用量。
 
-需要关闭时设置：
+需要开启时设置：
 
 ```text
-CODEBUDDY_BRIDGE_THINKING_LEAD=0
+CODEBUDDY_BRIDGE_THINKING_LEAD=1
 ```
 
 思考一旦交付给客户端，网关就不能再完全隐藏这次输出后重试；后续错误按已开始的流处理。具体切换行为取决于 Magpie。
@@ -231,11 +231,11 @@ curl -N http://127.0.0.1:3425/v1/messages \
 | 工具 | 执行位置 | 默认行为 |
 |---|---|---|
 | 客户端声明的 MCP 工具 | 客户端 | 通过工具轮调用并回传结果 |
-| CodeBuddy 原生 Bash、Read、Edit、Write 等 | **运行 Magpie 的宿主机** | 允许，由 CLI 执行 |
+| CodeBuddy 原生 Bash、Read、Edit、Write 等 | **运行 Magpie 的宿主机** | 关闭；设 `CODEBUDDY_BRIDGE_NATIVE_TOOLS=1` 后由 CLI 执行 |
 
 原生工具的工作目录是插件宿主的 `process.cwd()`，**不保证是客户端项目目录**。远端客户端尤其要区分这两个位置。
 
-希望操作只通过客户端工具时，设置 `CODEBUDDY_BRIDGE_NATIVE_TOOLS=0`，不要同时开启 `CODEBUDDY_BRIDGE_SKIP_PERMISSIONS`。CLI 可能将原生工具拒绝视为本轮取消，不能保证它一定改用客户端工具。
+默认只允许客户端工具，CodeBuddy 原生工具被关闭。需要原生工具时设置 `CODEBUDDY_BRIDGE_NATIVE_TOOLS=1`，不要同时开启 `CODEBUDDY_BRIDGE_SKIP_PERMISSIONS`。CLI 可能将原生工具拒绝视为本轮取消，不能保证它一定改用客户端工具。
 
 插件只为会话显式提供自己的 MCP 服务，未强制 `--strict-mcp-config`。CLI 如何加载自身配置和其他 MCP 服务由 CLI 决定，本插件不提供完整配置隔离承诺。
 
@@ -287,13 +287,13 @@ Magpie 的 Provider Concurrency 和本插件的进程上限是两处设置，可
 | `CODEBUDDY_BRIDGE_IDLE_MS` | `600000` | 空闲进程回收时限，单位毫秒 |
 | `CODEBUDDY_BRIDGE_QUEUE_MS` | `300000` | 同一对话排队时限，超时返回 503 |
 | `CODEBUDDY_BRIDGE_FIRST_EVENT_MS` | `2500` | 流开始前检查早期错误的等待窗口，不是任务超时 |
-| `CODEBUDDY_BRIDGE_THINKING_LEAD` | 开启 | 首个真实思考前发送空格正文，设 `0` 关闭 |
+| `CODEBUDDY_BRIDGE_THINKING_LEAD` | 关闭 | 设 `1` 时在首个真实思考前发送空格正文，兼容仍扣住思考的旧版 Magpie |
 | `CODEBUDDY_BRIDGE_START_TIMEOUT_MS` | 正常会话 `90000`；目录探测 `45000` | 进程启动、ACP 握手的超时 |
 | `CODEBUDDY_BRIDGE_TURN_IDLE_MS` | `600000` | 活跃响应中无事件进展的最长时间 |
 | `CODEBUDDY_BRIDGE_TOOL_DEADLINE_MS` | `150000` | MCP 工具未完成时发送占位结果的等待时间 |
 | `CODEBUDDY_BRIDGE_TOOL_TIMEOUT_MS` | `1800000` | 每次工具响应后等待有效客户端续接的时限 |
 | `CODEBUDDY_BRIDGE_CATALOG_TTL_MS` | `300000` | 模型目录缓存时长 |
-| `CODEBUDDY_BRIDGE_NATIVE_TOOLS` | 开启 | 设 `0` 拒绝 CodeBuddy 原生工具 |
+| `CODEBUDDY_BRIDGE_NATIVE_TOOLS` | 关闭 | 设 `1` 允许 CodeBuddy 原生工具（在插件宿主工作目录执行） |
 | `CODEBUDDY_BRIDGE_SKIP_PERMISSIONS` | 关闭 | 设 `1` 添加 `--dangerously-skip-permissions`，仅用于明确可信的环境 |
 | `CODEBUDDY_AUTH_TOKEN` | 未设置 | 无账号回调时的默认 token |
 | `CODEBUDDY_AUTH_TOKEN_FILE` | 未设置 | 同上，读取裸 token 或含 `accessToken` / `auth.accessToken` 的 JSON |
@@ -323,7 +323,7 @@ export CODEBUDDY_BRIDGE_MAX_PROCS=4
 | 401 / 授权不可读 | 在 Magpie 中重新授权报错的账号。只在终端 `/login` 不会替换 Magpie 已保存的账号 token |
 | 409 / 工具结果不匹配 | 检查工具 ID、账号、模型、工具 schema 和历史。超时前可补正确结果；状态已失效时从自洽历史重新开始，不要反复发送错误结果 |
 | 503 | 区分同一对话仍在执行、排队超时和全池无空闲槽位。持续输出的任务应等待；被放弃的工具轮会按续接时限回收。资源允许时再提高并发和进程上限 |
-| 没看到思考 | 检查客户端是否请求并显示 thinking；确认未禁用空格兼容措施。CLI 首次启动和模型本身的等待仍会影响首片耗时 |
+| 没看到思考 | 检查客户端是否请求并显示 thinking；若长时间无思考，可设 `CODEBUDDY_BRIDGE_THINKING_LEAD=1` 启用旧版 Magpie 思考放行兼容。CLI 首次启动和模型本身的等待仍会影响首片耗时 |
 | 工具没有执行 | 确认客户端发送了工具定义和工具结果，区分客户端工具与宿主原生工具；不能保证模型每轮都会调用工具 |
 | 图片或文档失败 | 图片需内联且模型支持；PDF、音视频不能按原生媒体转发，文字文档支持范围见上表 |
 | 余额查询报错 | 检查该账号授权与账号服务连接。不会自动改用其他账号或显示假零余额 |

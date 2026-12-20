@@ -303,7 +303,6 @@ test('codebuddyLaunchArgs omits empty values and never adds --effort by default'
   const args = codebuddyLaunchArgs({
     model: '',
     effort: '',
-    tools: '',
     permissionMode: '',
     skipPermissions: false,
   })
@@ -322,6 +321,11 @@ test('codebuddyLaunchArgs sessionPersistence false', () => {
 test('codebuddyLaunchArgs keeps a custom tools value', () => {
   const args = codebuddyLaunchArgs({ tools: 'none' })
   assert.equal(args[args.indexOf('--tools') + 1], 'none')
+})
+
+test('codebuddyLaunchArgs disables built-in tools for an explicit empty string', () => {
+  const args = codebuddyLaunchArgs({ tools: '' })
+  assert.equal(args[args.indexOf('--tools') + 1], '')
 })
 
 test('codebuddyVersion returns null when the launcher cannot run', async (t) => {
