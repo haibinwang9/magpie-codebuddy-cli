@@ -4,7 +4,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { CodeBuddySignIn, SignInError, tokenIdentity, validToken } from "../accounts.mjs"
+import { CodeBuddySignIn, SignInError, normalizeAuthOrigin, tokenIdentity, validToken } from "../accounts.mjs"
 import { accountOf } from "../index.mjs"
 
 // A JWT-shaped token carrying the claims CodeBuddy issues.
@@ -207,4 +207,31 @@ test("a page that is not CodeBuddy's own is never opened", async () => {
   const signIn = new CodeBuddySignIn({ fetch, origin: "https://www.codebuddy.cn", platform: "workbuddy" })
   const started = await signIn.start()
   assert.match(started.url, /^https:\/\/www\.codebuddy\.cn\//)
+})
+
+
+test("a sign-in origin must be a plain https origin", async () => {
+  assert.equal(normalizeAuthOrigin("https://example.test/tenant?x=1"), "https://example.test")
+  assert.equal(normalizeAuthOrigin("https://example.test:8443/path"), "https://example.test:8443")
+  for (const bad of [undefined, "", "http://example.test", "https://user@example.test", "https://user:pass@example.test", "not a url"]) {
+    assert.equal(normalizeAuthOrigin(bad), "", String(bad))
+  }
+  assert.throws(() => new CodeBuddySignIn({ origin: "http://example.test" }), SignInError)
+  assert.throws(() => new CodeBuddySignIn({ origin: "https://user@example.test" }), SignInError)
+
+  const calls = []
+  const fetch = async (url) => {
+    calls.push(String(url))
+    if (String(url).includes("/auth/state")) {
+      return new Response(JSON.stringify({ code: 0, data: { state: "s-enterprise" } }), {
+        status: 200, headers: { "Content-Type": "application/json" },
+      })
+    }
+    return new Response("{}", { status: 404 })
+  }
+  const signIn = new CodeBuddySignIn({ fetch, origin: "https://example.test/some/path", platform: "CLI" })
+  const started = await signIn.start()
+  assert.equal(calls[0], "https://example.test/v2/plugin/auth/state?platform=CLI")
+  assert.equal(started.origin, "https://example.test")
+  assert.equal(started.url, "https://example.test/login?platform=CLI&state=s-enterprise")
 })

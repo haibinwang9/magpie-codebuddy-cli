@@ -28,19 +28,27 @@ const MAX_BODY = 64 * 1024
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value)
 const text = (value) => (typeof value === "string" ? value : "")
 
+// A sign-in origin is a plain HTTPS origin: no userinfo, no path, no
+// downgrade to http. A bad configured value falls back; an explicit
+// constructor value is refused.
+export function normalizeAuthOrigin(value) {
+  const raw = text(value).trim()
+  if (!raw) return ""
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return ""
+    return parsed.origin
+  } catch {
+    return ""
+  }
+}
+
 // The page CodeBuddy's CLI opens when signing in. An enterprise install points
 // at its own endpoint (settings.json `enterpriseEndpoint`), not
 // www.codebuddy.cn, and a token from the wrong origin is rejected by the CLI.
 function configuredOrigin() {
-  const fromEnv = text(process.env.CODEBUDDY_AUTH_ORIGIN).trim()
-  if (fromEnv) {
-    try {
-      const parsed = new URL(fromEnv)
-      if (parsed.protocol === "https:") return parsed.origin
-    } catch {
-      // Fall through to the CLI's settings.
-    }
-  }
+  const fromEnv = normalizeAuthOrigin(process.env.CODEBUDDY_AUTH_ORIGIN)
+  if (fromEnv) return fromEnv
   const dirs = [
     process.env.CODEBUDDY_CONFIG_DIR,
     path.join(os.homedir(), ".cli"),
@@ -50,10 +58,8 @@ function configuredOrigin() {
     if (!dir) continue
     try {
       const settings = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8"))
-      const endpoint = text(settings?.enterpriseEndpoint).trim()
-      if (!endpoint) continue
-      const parsed = new URL(endpoint)
-      if (parsed.protocol === "https:") return parsed.origin
+      const origin = normalizeAuthOrigin(settings?.enterpriseEndpoint)
+      if (origin) return origin
     } catch {
       // Try the next place.
     }
@@ -161,10 +167,12 @@ export class CodeBuddySignIn {
     origin = configuredOrigin(),
     platform = configuredPlatform(),
   } = {}) {
+    const verifiedOrigin = normalizeAuthOrigin(origin)
+    if (!verifiedOrigin) throw new SignInError("CodeBuddy sign-in needs an https origin")
     this.#fetch = fetcher
     this.#now = now
-    this.#origin = origin
-    this.#platform = platform
+    this.#origin = verifiedOrigin
+    this.#platform = text(platform).trim() || configuredPlatform()
   }
 
   get pending() {
@@ -231,8 +239,8 @@ export class CodeBuddySignIn {
         // Keep CodeBuddy's own page.
       }
     }
-    this.#flows.set(state, { expires: this.#now() + FLOW_TTL_MS })
-    return { url, state, expiresIn: Math.floor(FLOW_TTL_MS / 1000), interval: POLL_INTERVAL_S }
+    this.#flows.set(state, { expires: this.#now() + FLOW_TTL_MS, origin: this.#origin })
+    return { url, state, origin: this.#origin, expiresIn: Math.floor(FLOW_TTL_MS / 1000), interval: POLL_INTERVAL_S }
   }
 
   /**
@@ -279,7 +287,7 @@ export class CodeBuddySignIn {
       // The token is what matters; a name is only how Magpie shows the account.
     }
     this.#flows.delete(state)
-    return { token, identity }
+    return { token, identity, origin: flow.origin }
   }
 
   cancel(state) {
