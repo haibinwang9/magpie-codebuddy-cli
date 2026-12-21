@@ -942,6 +942,176 @@ test("missing parameter close stays text and recovers a following container at e
   }
 })
 
+test("missing parameter close with prose between containers never borrows values", async () => {
+  const tools = [
+    { name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } },
+    { name: "web_search", inputSchema: { type: "object", properties: { queries: { type: "array" } } } },
+  ]
+  const wrapBash = dsmlWrapBash
+  const wrapWeb = (queries) =>
+    dsmlTagOpen("calls") +
+    dsmlTagOpen('invoke name="web_search"') +
+    dsmlTagOpen('parameter name="queries"') + queries + dsmlTagClose("parameter") +
+    dsmlTagClose("invoke") + dsmlTagClose("calls")
+  const wrapKind = (kind, command) =>
+    `<${DSML_BAR}DSML${DSML_BAR} ${kind}>` +
+    dsmlTagOpen('invoke name="bash"') +
+    dsmlTagOpen('parameter name="command" string="true"') + command + dsmlTagClose("parameter") +
+    dsmlTagClose("invoke") + `</${DSML_BAR}DSML${DSML_BAR} ${kind}>`
+
+  const D1 = wrapBash("first-input")
+  const D2 = wrapBash("second-input")
+  const parameterClose = dsmlTagClose("parameter")
+  const missing = D1.replace(parameterClose, "")
+  const wrongPlain = D1.replace(parameterClose, "</param>")
+  const wrongPrefixed = D1.replace(parameterClose, `</${DSML_BAR}DSML${DSML_BAR} param>`)
+  const noInvokeClose = missing.replace(dsmlTagClose("invoke"), "")
+  const brokenNested = D1.replace(parameterClose,
+    dsmlTagOpen('parameter name="other"') + "fourth-input" + parameterClose)
+  const unknownCall = D2.replace('name="bash"', 'name="other"')
+  const diffKindCall = wrapKind("tool_calls", "second-input")
+  const webCall = wrapWeb('["q"]')
+
+  assert.equal((missing + "\nx\n" + D2).length + 1, 284)
+  assert.equal((missing + "\n说明\n" + D2).length + 1, 285)
+  assert.equal((missing + "\nRetrying.\n\n" + D2).length + 1, 293)
+
+  const check = async (raw, expectedCalls, expectedText, label) => {
+    for (let cut = 0; cut <= raw.length; cut++) {
+      const at = `${label} split ${cut}`
+      const { blocks, events } = await replyToChunks([raw.slice(0, cut), raw.slice(cut)], tools)
+      const calls = blocks.filter((entry) => entry.type === "tool_use")
+      assert.equal(calls.length, expectedCalls.length, at)
+      assert.deepEqual(calls.map((call) => [call.name, call.input]), expectedCalls, at)
+      assert.equal(new Set(calls.map((call) => call.id)).size, calls.length, at)
+      for (const call of calls) assert.match(call.id, /^toolu_[0-9a-f]{24}$/, at)
+      assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), expectedText, at)
+      assert.equal(stopOf(events), expectedCalls.length ? "tool_use" : "end_turn", at)
+    }
+  }
+
+  const prose = [
+    "\n\n",
+    "\nx\n",
+    "\n说明\n",
+    "\nRetrying.\n\n",
+    "\nline one\nline two\n\n继续\n\n",
+  ]
+  for (const block of [missing, wrongPlain, wrongPrefixed, noInvokeClose]) {
+    for (const sep of prose) {
+      const trailing = sep.replace(/[ \t\r\n]+$/, "")
+      await check(block + sep + D2, [["bash", { command: "second-input" }]], block + trailing,
+        `${JSON.stringify(block.slice(-40))} ${JSON.stringify(sep)}`)
+    }
+  }
+  // Different following containers and invalid/unknown following blocks.
+  for (const sep of prose) {
+    const trailing = sep.replace(/[ \t\r\n]+$/, "")
+    await check(missing + sep + webCall, [["web_search", { queries: ["q"] }]], missing + trailing, `web ${JSON.stringify(sep)}`)
+    await check(missing + sep + diffKindCall, [["bash", { command: "second-input" }]], missing + trailing, `kind ${JSON.stringify(sep)}`)
+    await check(missing + sep + unknownCall, [], missing + sep + unknownCall, `unknown ${JSON.stringify(sep)}`)
+  }
+  // Multi-fragment delivery of the retry-prose case.
+  const retry = missing + "\nRetrying.\n\n" + D2
+  for (const size of [1, 2, 3, 5, 7, 11, 13, 17, 23, 31]) {
+    const chunks = []
+    for (let i = 0; i < retry.length; i += size) chunks.push(retry.slice(i, i + size))
+    const { blocks, events } = await replyToChunks(chunks, tools)
+    const calls = blocks.filter((entry) => entry.type === "tool_use")
+    assert.equal(calls.length, 1, `chunk size ${size}`)
+    assert.deepEqual(calls[0].input, { command: "second-input" }, `chunk size ${size}`)
+    assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), missing + "\nRetrying.")
+    assert.equal(stopOf(events), "tool_use")
+  }
+  // Same-container new parameter: ambiguous, so the entire container stays text.
+  await check(brokenNested, [], brokenNested, "nested parameter")
+  await check(brokenNested + "\n说明\n" + D2, [["bash", { command: "second-input" }]],
+    brokenNested + "\n说明", "nested parameter followed")
+  // A merged same-container input has no identifiable split: preserve all text.
+  const merged = missing.replace(dsmlTagClose("calls"), "") + "\n" + D2.replace(dsmlTagOpen("calls"), "")
+  await check(merged, [], merged, "merged same container")
+  // Missing the outer calls close as well: preserve all text when no boundary is provable.
+  const noOuterClose = D1.replace(dsmlTagClose("calls"), "") + "\n说明\n" + D2
+  await check(noOuterClose, [], noOuterClose, "missing outer close")
+  // Plain tags and the short reproduction from the review.
+  const plainBad = '<tool_calls><invoke name="bash"><parameter name="command">a</invoke></tool_calls>'
+  const plainGood = '<tool_calls><invoke name="bash"><parameter name="command">b</parameter></invoke></tool_calls>'
+  const plainRaw = plainBad + "\nx\n" + plainGood
+  assert.equal(plainRaw.length + 1, 178)
+  await check(plainRaw, [["bash", { command: "b" }]], plainBad + "\nx", "plain tags")
+})
+
+test("tag-like literals in parameter values remain valid calls", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D2 = dsmlWrapBash("second-input")
+  const literals = [
+    "literal </calls><tool_calls> example",
+    'literal </invoke><invoke name="bash"> example',
+    "literal </calls><tool_calls></tool_calls> example",
+    "literal <calls><tool_calls> example",
+    `literal </${DSML_BAR}DSML${DSML_BAR} calls><${DSML_BAR}DSML${DSML_BAR} tool_calls> example`,
+    "literal </calls> and </invoke> tag",
+  ]
+  const check = async (raw, expectedInputs, label) => {
+    for (let cut = 0; cut <= raw.length; cut++) {
+      const at = `${label} split ${cut}`
+      const { blocks, events } = await replyToChunks([raw.slice(0, cut), raw.slice(cut)], tools)
+      const calls = blocks.filter((entry) => entry.type === "tool_use")
+      assert.equal(calls.length, expectedInputs.length, at)
+      assert.deepEqual(calls.map((call) => call.input), expectedInputs, at)
+      assert.equal(new Set(calls.map((call) => call.id)).size, calls.length, at)
+      for (const call of calls) assert.match(call.id, /^toolu_[0-9a-f]{24}$/, at)
+      assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), "", at)
+      assert.equal(stopOf(events), "tool_use", at)
+    }
+  }
+  for (const literal of literals) {
+    const single = dsmlWrapBash(literal)
+    await check(single, [{ command: literal }], `single ${literal}`)
+    await check(single + "\n\n" + D2, [{ command: literal }, { command: "second-input" }], `paired ${literal}`)
+  }
+})
+
+test("fake ACP returns malformed block text and only the following call across prose", async (t) => {
+  const tools = [{ name: "bash", description: "run bash", input_schema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D1 = dsmlWrapBash("first-input")
+  const D2 = dsmlWrapBash("second-input")
+  const bad = D1.replace(dsmlTagClose("parameter"), "")
+  const raw = bad + "\nx\n" + D2
+  const prompt = { text: [bad, "\nx\n", D2] }
+  const { dir, launcher } = fakeLaunch({ prompts: [prompt, prompt] })
+  process.env.CODEBUDDY_PATH = launcher
+  const { CodeBuddyCliPlugin } = await import("../index.mjs")
+  const hooks = await CodeBuddyCliPlugin()
+  try {
+    const body = {
+      model: "codebuddy-cli/hy3", max_tokens: 100, stream: true, tools,
+      messages: [{ role: "user", content: "malformed block then retry" }],
+    }
+    const streamed = await ask(hooks, body)
+    assert.equal(streamed.status, 200)
+    const streamedBlocks = blocksOf(streamed.events)
+    const streamedCalls = streamedBlocks.filter((entry) => entry.type === "tool_use")
+    assert.equal(streamedCalls.length, 1)
+    assert.deepEqual(streamedCalls[0].input, { command: "second-input" })
+    assert.equal(streamedBlocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), bad + "\nx")
+    assert.equal(stopOf(streamed.events), "tool_use")
+
+    const nonStreamed = await ask(hooks, { ...body, stream: false })
+    assert.equal(nonStreamed.status, 200)
+    const message = JSON.parse(nonStreamed.text)
+    assert.equal(message.stop_reason, "tool_use")
+    const nonStreamCalls = message.content.filter((entry) => entry.type === "tool_use")
+    assert.equal(nonStreamCalls.length, 1)
+    assert.deepEqual(nonStreamCalls[0].input, { command: "second-input" })
+    assert.equal(message.content.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), bad + "\nx")
+  } finally {
+    await hooks.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test("consecutive containers after a newline keep Markdown indentation guards", async () => {
   const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
   const D1 = dsmlWrapBash("first-input")

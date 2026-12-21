@@ -650,6 +650,7 @@ function dsmlTagPatternsFor(tag) {
   const prefix = String.raw`[|｜][|\s｜]*DSML[|\s｜]*`
   cached = {
     open: new RegExp(String.raw`^<\s*(?:${prefix})?${safe}(?=\s)${DSML_ATTR_TEXT}>`, "i"),
+    openSearch: new RegExp(String.raw`<\s*(?:${prefix})?${safe}(?=\s)${DSML_ATTR_TEXT}>`, "gi"),
     closeAt: new RegExp(String.raw`^<\/\s*(?:${prefix}${safe}|${safe})\s*>`, "i"),
     closeAny: new RegExp(String.raw`<\/\s*(?:${prefix}${safe}|${safe})\s*>`, "i"),
     closeSearch: new RegExp(String.raw`<\/\s*(?:${prefix}${safe}|${safe})\s*>`, "gi"),
@@ -677,28 +678,62 @@ function findDsmlCloseTag(source, pos, tag) {
   return match ? { index: match.index, end: match[0].length } : null
 }
 
-// Locate the close tag of an open parameter. A literal outer close tag in the
-// value is allowed, but if that outer close is followed by another standalone
-// container before the parameter closes, the parameter cannot borrow that
-// later container's close tag: the candidate ends at its own outer close.
+function findNextDsmlOpen(source, start, limit, tag) {
+  const search = dsmlTagPatternsFor(tag).openSearch
+  search.lastIndex = start
+  const match = search.exec(source)
+  search.lastIndex = 0
+  return match && match.index < limit ? match.index : -1
+}
+
+function findNextDsmlClose(source, start, limit, tag) {
+  const search = dsmlTagPatternsFor(tag).closeSearch
+  search.lastIndex = start
+  const match = search.exec(source)
+  search.lastIndex = 0
+  return match && match.index < limit ? match.index : -1
+}
+
+// Locate the close tag of an open parameter without letting it borrow a later
+// structural open tag. Literal container/close tags stay text in the value,
+// but a new invoke or parameter open before the candidate close means the
+// candidate crossed into another call or container. The conflict boundary is
+// the nearest enclosing close before that new structure, or the next enclosing
+// close after it when the malformed parameter never closed its own container.
 function findDsmlParamBoundary(source, start, openKind) {
   const closeParam = findDsmlCloseTag(source, start, "parameter")
   const limit = closeParam ? start + closeParam.index : source.length
+  const paramOpen = findNextDsmlOpen(source, start, limit, "parameter")
+  let nestedOpen = paramOpen
+  if (nestedOpen < 0) {
+    const invokeOpen = findNextDsmlOpen(source, start, limit, "invoke")
+    // A lone tag-shaped literal such as `<invoke name="bash"> example` is not
+    // a new call; require a completed invoke structure before treating it as
+    // a structural boundary.
+    if (invokeOpen >= 0 && findNextDsmlClose(source, invokeOpen, limit, "invoke") >= 0) {
+      nestedOpen = invokeOpen
+    }
+  }
   const outer = dsmlTagPatternsFor(openKind).closeSearch
+  if (nestedOpen < 0) {
+    if (!closeParam) return null
+    return { close: closeParam, conflict: false, conflictEnd: 0 }
+  }
   outer.lastIndex = start
   let match
+  let before = 0
+  let after = 0
   while ((match = outer.exec(source))) {
-    if (match.index >= limit) break
     const outerEnd = match.index + match[0].length
-    const next = skipDsmlWhitespace(source, outerEnd)
-    if (next < source.length && DSML_OPEN_RE.test(source.slice(next))) {
-      outer.lastIndex = 0
-      return { close: closeParam, conflictEnd: outerEnd }
+    if (match.index < nestedOpen) {
+      before = outerEnd
+    } else {
+      after = outerEnd
+      break
     }
   }
   outer.lastIndex = 0
-  if (!closeParam) return null
-  return { close: closeParam, conflictEnd: 0 }
+  return { close: closeParam, conflict: true, conflictEnd: before || after }
 }
 
 function trailingIndentColumns(separator) {
@@ -855,7 +890,7 @@ function parseDsmlContainerAt(source, pos, tools) {
       if (stringFlag !== null && stringFlag !== "true" && stringFlag !== "false") return null
       cursor += paramMatch[0].length
       const paramBoundary = findDsmlParamBoundary(source, cursor, openKind)
-      if (!paramBoundary || paramBoundary.conflictEnd) return null
+      if (!paramBoundary || paramBoundary.conflict) return null
       const closeParam = paramBoundary.close
       const rawValue = source.slice(cursor, cursor + closeParam.index)
       cursor += closeParam.index + closeParam.end
@@ -936,7 +971,9 @@ function findDsmlCloseEnd(rest, openKind, openLen) {
       // A literal `</calls>` may still arrive inside the open parameter value,
       // so without its close tag we cannot call this candidate malformed yet.
       if (!paramBoundary) return null
-      if (paramBoundary.conflictEnd) return { end: paramBoundary.conflictEnd, valid: false }
+      if (paramBoundary.conflict) {
+        return paramBoundary.conflictEnd ? { end: paramBoundary.conflictEnd, valid: false } : null
+      }
       pos += paramBoundary.close.index + paramBoundary.close.end
     }
   }
