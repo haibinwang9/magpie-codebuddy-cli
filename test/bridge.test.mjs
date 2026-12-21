@@ -522,8 +522,88 @@ test("DSML after newline or HTML in same chunk converts without duplicate ids ac
   assert.notEqual(t1.id, t2.id)
   assert.deepEqual(t1.input, { command: "pwd" })
   assert.deepEqual(t2.input, { command: "pwd" })
-  assert.equal(b1.filter((b) => b.type === "text").map((b) => b.text).join(""), "Checking.\n")
+  assert.equal(b1.filter((b) => b.type === "text").map((b) => b.text).join(""), "Checking.")
   assert.equal(b2.filter((b) => b.type === "text").map((b) => b.text).join(""), "<div>ok</div>")
+})
+
+test("four-space and tab indented Markdown examples never become tool calls", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D = '<｜DSML｜ calls><｜DSML｜ invoke name="bash"><｜DSML｜ parameter name="command" string="true">echo TEST</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'
+  for (const text of ["示例\n\n    " + D, "示例\n\n\t" + D, "     " + D]) {
+    for (let cut = 0; cut <= text.length; cut++) {
+      const { blocks, events } = await replyToChunks([text.slice(0, cut), text.slice(cut)], tools)
+      const label = `split ${cut} of ${JSON.stringify(text.slice(0, 12))}`
+      assert.equal(blocks.filter((block) => block.type === "tool_use").length, 0, label)
+      assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), text, label)
+      assert.equal(stopOf(events), "end_turn", label)
+    }
+  }
+})
+
+test("thinking text sent as the answer keeps line and code context", async (t) => {
+  const D = '<｜DSML｜ calls><｜DSML｜ invoke name="bash"><｜DSML｜ parameter name="command" string="true">echo TEST</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'
+  const tools = [{
+    name: "bash", description: "run bash",
+    input_schema: { type: "object", properties: { command: { type: "string" } } },
+  }]
+  const { dir, launcher } = fakeLaunch({ prompts: [{ thinking: ["Example: "], text: [D] }] })
+  process.env.CODEBUDDY_PATH = launcher
+  const { CodeBuddyCliPlugin } = await import("../index.mjs")
+  const hooks = await CodeBuddyCliPlugin()
+  try {
+    const { status, events } = await ask(hooks, {
+      model: "codebuddy-cli/hy3", max_tokens: 100, stream: true, tools,
+      messages: [{ role: "user", content: "format example" }],
+    })
+    assert.equal(status, 200)
+    const blocks = blocksOf(events)
+    assert.equal(blocks.filter((block) => block.type === "tool_use").length, 0)
+    assert.equal(stopOf(events), "end_turn")
+    assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), "Example: " + D)
+  } finally {
+    await hooks.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("the same text before a converted call is independent of newline splitting", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D = '<｜DSML｜ calls><｜DSML｜ invoke name="bash"><｜DSML｜ parameter name="command" string="true">pwd</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'
+  const text = "Checking.\n\n" + D
+  for (let cut = 0; cut <= text.length; cut++) {
+    const { blocks, events } = await replyToChunks([text.slice(0, cut), text.slice(cut)], tools)
+    const calls = blocks.filter((block) => block.type === "tool_use")
+    assert.equal(calls.length, 1, `split ${cut}`)
+    assert.deepEqual(calls[0].input, { command: "pwd" })
+    assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), "Checking.", `split ${cut}`)
+    assert.equal(stopOf(events), "tool_use")
+  }
+})
+
+test("DSML candidate length cap and literal closing tags agree across splits", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const wrap = (command) => `<｜DSML｜ calls><｜DSML｜ invoke name="bash"><｜DSML｜ parameter name="command" string="true">${command}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>`
+
+  const huge = wrap("z".repeat(262145))
+  for (const chunks of [[huge], [huge.slice(0, -18), huge.slice(-18)]]) {
+    const { blocks, events } = await replyToChunks(chunks, tools)
+    assert.equal(blocks.filter((block) => block.type === "tool_use").length, 0)
+    assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), huge)
+    assert.equal(stopOf(events), "end_turn")
+  }
+
+  for (const command of ["literal </calls> tag", "literal </invoke> tag"]) {
+    const text = wrap(command)
+    for (let cut = 0; cut <= text.length; cut++) {
+      const { blocks, events } = await replyToChunks([text.slice(0, cut), text.slice(cut)], tools)
+      const calls = blocks.filter((block) => block.type === "tool_use")
+      assert.equal(calls.length, 1, `split ${cut} of ${command}`)
+      assert.deepEqual(calls[0].input, { command })
+      assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), "", `split ${cut}`)
+      assert.equal(stopOf(events), "tool_use")
+    }
+  }
 })
 
 test("DSML attribute parsing rejects ambiguous names, duplicates and lossy params", async () => {

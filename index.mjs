@@ -614,16 +614,7 @@ const DSML_START = /^<\s*[|｜][|\s｜]*DSML/i
 const DSML_TAG = /^<\s*(?:tool_calls?|function_calls?|invoke\b|parameter\b)/i
 const DSML_WORDS = ["dsml", "tool_call", "tool_calls", "function_call", "function_calls", "invoke", "parameter"]
 const DSML_OPEN_RE = /^<\s*(?:[|｜][|\s｜]*DSML[|\s｜]*(calls|function_calls|tool_calls)|(function_calls|tool_calls))\s*>/i
-const DSML_CLOSE_RE = /<\/\s*(?:[|｜][|\s｜]*DSML[|\s｜]*(calls|function_calls|tool_calls)|(function_calls|tool_calls))\s*>\s*$/i
 const DSML_ATTR_TEXT = String.raw`((?:[^>"']|"[^"]*"|'[^']*')*)`
-const DSML_INVOKE_RE = new RegExp(
-  String.raw`<\s*(?:[|｜][|\s｜]*DSML[|\s｜]*)?invoke(?=\s)${DSML_ATTR_TEXT}>([\s\S]*?)<\/\s*(?:[|｜][|\s｜]*DSML[|\s｜]*)?invoke\s*>`,
-  "gi",
-)
-const DSML_PARAM_RE = new RegExp(
-  String.raw`<\s*(?:[|｜][|\s｜]*DSML[|\s｜]*)?parameter(?=\s)${DSML_ATTR_TEXT}>([\s\S]*?)<\/\s*(?:[|｜][|\s｜]*DSML[|\s｜]*)?parameter\s*>`,
-  "gi",
-)
 const DSML_MAX_CHARS = 256 * 1024
 
 function isDsmlStart(text) {
@@ -639,6 +630,41 @@ function couldBeDsmlPrefix(text) {
   if (!word) return "partial"
   if (!/^[a-z_]+$/.test(word)) return false
   return DSML_WORDS.some((t) => t.startsWith(word)) ? "partial" : false
+}
+
+const dsmlTagPatterns = new Map()
+
+function dsmlTagPatternsFor(tag) {
+  let cached = dsmlTagPatterns.get(tag)
+  if (cached) return cached
+  const safe = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const prefix = String.raw`[|｜][|\s｜]*DSML[|\s｜]*`
+  cached = {
+    open: new RegExp(String.raw`^<\s*(?:${prefix})?${safe}(?=\s)${DSML_ATTR_TEXT}>`, "i"),
+    closeAt: new RegExp(String.raw`^<\/\s*(?:${prefix}${safe}|${safe})\s*>`, "i"),
+    closeAny: new RegExp(String.raw`<\/\s*(?:${prefix}${safe}|${safe})\s*>`, "i"),
+  }
+  dsmlTagPatterns.set(tag, cached)
+  return cached
+}
+
+function skipDsmlWhitespace(source, pos) {
+  while (pos < source.length && /\s/.test(source[pos])) pos++
+  return pos
+}
+
+function matchDsmlOpenTagAt(source, pos, tag) {
+  return dsmlTagPatternsFor(tag).open.exec(source.slice(pos))
+}
+
+function dsmlCloseTagLengthAt(source, pos, tag) {
+  const match = dsmlTagPatternsFor(tag).closeAt.exec(source.slice(pos))
+  return match ? match[0].length : 0
+}
+
+function findDsmlCloseTag(source, pos, tag) {
+  const match = dsmlTagPatternsFor(tag).closeAny.exec(source.slice(pos))
+  return match ? { index: match.index, end: match[0].length } : null
 }
 
 // Parse a tag's attributes one quoted value at a time. A regex looking for
@@ -741,42 +767,40 @@ export function parseDsmlToolCalls(text, tools) {
   if (typeof text !== "string" || !Array.isArray(tools) || !tools.length) return null
   const source = text.trim()
   const openMatch = DSML_OPEN_RE.exec(source)
-  const closeMatch = DSML_CLOSE_RE.exec(source)
-  if (!openMatch || !closeMatch) return null
+  if (!openMatch) return null
   const openKind = (openMatch[1] ?? openMatch[2] ?? "").toLowerCase()
-  const closeKind = (closeMatch[1] ?? closeMatch[2] ?? "").toLowerCase()
-  if (!openKind || openKind !== closeKind) return null
-
-  const innerStart = openMatch[0].length
-  const innerEnd = closeMatch.index
-  if (innerEnd < innerStart) return null
-  const inner = source.slice(innerStart, innerEnd)
-
+  if (!openKind) return null
+  let pos = openMatch[0].length
   const calls = []
-  let cursor = 0
-  DSML_INVOKE_RE.lastIndex = 0
   for (;;) {
-    const invokeMatch = DSML_INVOKE_RE.exec(inner)
-    if (!invokeMatch) break
-    if (inner.slice(cursor, invokeMatch.index).trim()) return null
-    cursor = invokeMatch.index + invokeMatch[0].length
-
+    pos = skipDsmlWhitespace(source, pos)
+    if (pos >= source.length) return null
+    const closeLen = dsmlCloseTagLengthAt(source, pos, openKind)
+    if (closeLen) {
+      pos += closeLen
+      if (source.slice(pos).trim()) return null
+      return calls.length ? calls : null
+    }
+    const invokeMatch = matchDsmlOpenTagAt(source, pos, "invoke")
+    if (!invokeMatch) return null
     const invokeAttrs = parseDsmlAttributes(invokeMatch[1])
     if (!invokeAttrs || invokeAttrs.size !== 1 || !invokeAttrs.has("name")) return null
     const rawName = invokeAttrs.get("name")
     const tool = rawName ? resolveDeclaredTool(rawName, tools) : null
     if (!tool) return null
+    pos += invokeMatch[0].length
 
-    const body = invokeMatch[2]
     const args = {}
-    let paramCursor = 0
-    DSML_PARAM_RE.lastIndex = 0
     for (;;) {
-      const paramMatch = DSML_PARAM_RE.exec(body)
-      if (!paramMatch) break
-      if (body.slice(paramCursor, paramMatch.index).trim()) return null
-      paramCursor = paramMatch.index + paramMatch[0].length
-
+      pos = skipDsmlWhitespace(source, pos)
+      if (pos >= source.length) return null
+      const invokeClose = dsmlCloseTagLengthAt(source, pos, "invoke")
+      if (invokeClose) {
+        pos += invokeClose
+        break
+      }
+      const paramMatch = matchDsmlOpenTagAt(source, pos, "parameter")
+      if (!paramMatch) return null
       const paramAttrs = parseDsmlAttributes(paramMatch[1])
       if (!paramAttrs) return null
       for (const key of paramAttrs.keys()) {
@@ -786,16 +810,18 @@ export function parseDsmlToolCalls(text, tools) {
       if (!paramName || Object.hasOwn(args, paramName)) return null
       const stringFlag = paramAttrs.has("string") ? paramAttrs.get("string").toLowerCase() : null
       if (stringFlag !== null && stringFlag !== "true" && stringFlag !== "false") return null
+      pos += paramMatch[0].length
+      const closeParam = findDsmlCloseTag(source, pos, "parameter")
+      if (!closeParam) return null
+      const rawValue = source.slice(pos, pos + closeParam.index)
+      pos += closeParam.index + closeParam.end
       const schemaProp = tool.inputSchema?.properties?.[paramName]
-      const converted = parseDsmlParamValue(paramMatch[2], stringFlag, schemaProp)
+      const converted = parseDsmlParamValue(rawValue, stringFlag, schemaProp)
       if (!converted.ok) return null
       args[paramName] = converted.value
     }
-    if (body.slice(paramCursor).trim()) return null
     calls.push({ id: toolCallId(), name: tool.name, args })
   }
-  if (inner.slice(cursor).trim() || !calls.length) return null
-  return calls
 }
 
 function dsmlRestInfo(rest) {
@@ -813,14 +839,34 @@ function dsmlRestInfo(rest) {
   return null
 }
 
+// Find the container's own closing tag. Parameter bodies are raw text, so a
+// literal `</calls>` inside a parameter value is not the container's end.
 function findDsmlCloseEnd(rest, openKind, openLen) {
-  const kind = openKind.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  const closeRe = new RegExp(
-    String.raw`<\/\s*(?:[|｜][|\s｜]*DSML[|\s｜]*${kind}|${kind})\s*>`,
-    "i",
-  )
-  const match = closeRe.exec(rest.slice(openLen))
-  return match ? openLen + match.index + match[0].length : 0
+  let pos = openLen
+  for (;;) {
+    pos = skipDsmlWhitespace(rest, pos)
+    if (pos >= rest.length) return 0
+    const closeLen = dsmlCloseTagLengthAt(rest, pos, openKind)
+    if (closeLen) return pos + closeLen
+    const invokeMatch = matchDsmlOpenTagAt(rest, pos, "invoke")
+    if (!invokeMatch) return 0
+    pos += invokeMatch[0].length
+    for (;;) {
+      pos = skipDsmlWhitespace(rest, pos)
+      if (pos >= rest.length) return 0
+      const invokeClose = dsmlCloseTagLengthAt(rest, pos, "invoke")
+      if (invokeClose) {
+        pos += invokeClose
+        break
+      }
+      const paramMatch = matchDsmlOpenTagAt(rest, pos, "parameter")
+      if (!paramMatch) return 0
+      pos += paramMatch[0].length
+      const closeParam = findDsmlCloseTag(rest, pos, "parameter")
+      if (!closeParam) return 0
+      pos += closeParam.index + closeParam.end
+    }
+  }
 }
 
 function safeNormalizeTools(body) {
@@ -839,12 +885,13 @@ function safeNormalizeTools(body) {
  * session keeps its prompt request open, and the next HTTP request continues it.
  */
 function createTextState() {
-  return { atLineStart: true, fence: null, inlineTicks: 0, line: "" }
+  return { atLineStart: true, indentColumns: 0, fence: null, inlineTicks: 0, line: "" }
 }
 
 function cloneTextState(state) {
   return {
     atLineStart: state.atLineStart,
+    indentColumns: state.indentColumns,
     fence: state.fence ? { ch: state.fence.ch, len: state.fence.len } : null,
     inlineTicks: state.inlineTicks,
     line: state.line,
@@ -881,10 +928,18 @@ function advanceTextChar(state, ch) {
   if (ch === "\n" || ch === "\r") {
     finalizeTextLine(state)
     state.atLineStart = true
+    state.indentColumns = 0
+    return
+  }
+  if (ch === " " || ch === "\t") {
+    if (state.atLineStart) {
+      state.indentColumns += ch === "\t" ? 4 - (state.indentColumns % 4) : 1
+    }
+    state.line += ch
     return
   }
   state.line += ch
-  if (ch !== " " && ch !== "\t") state.atLineStart = false
+  state.atLineStart = false
 }
 
 function advanceTextState(state, text) {
@@ -1033,7 +1088,10 @@ function anthropicStream(session, turn, body, msgId, signal, tools = safeNormali
         const value = textBuffer
         textBuffer = ""
         readyDsml = null
-        if (dropWhitespaceOnly && !/[^ \t\r\n]/.test(value)) return
+        if (dropWhitespaceOnly && !/[^ \t\r\n]/.test(value)) {
+          if (content.length > 0 || open) emitFallbackText(value, true)
+          return
+        }
         emitFallbackText(value, true)
       }
 
@@ -1073,12 +1131,12 @@ function anthropicStream(session, turn, body, msgId, signal, tools = safeNormali
           let restart = false
           while (i < textBuffer.length) {
             const ch = textBuffer[i]
-            if (ch === "<" && st.atLineStart && !st.fence && st.inlineTicks === 0) {
+            if (ch === "<" && st.atLineStart && st.indentColumns < 4 && !st.fence && st.inlineTicks === 0) {
               const rest = textBuffer.slice(i)
               const info = dsmlRestInfo(rest)
               if (info) {
                 if (info.kind === "partial") {
-                  if (!final) {
+                  if (!final && rest.length <= DSML_MAX_CHARS) {
                     held = i
                     readyDsml = null
                     break
@@ -1103,7 +1161,7 @@ function anthropicStream(session, turn, body, msgId, signal, tools = safeNormali
                 const candidateText = rest.slice(0, closeEnd)
                 const after = rest.slice(closeEnd)
                 const afterNonWs = /[^ \t\r\n]/.test(after)
-                const calls = afterNonWs ? null : parseDsmlToolCalls(candidateText, tools)
+                const calls = afterNonWs || closeEnd > DSML_MAX_CHARS ? null : parseDsmlToolCalls(candidateText, tools)
                 if (!calls) {
                   if (afterNonWs) {
                     const cut = i + closeEnd
@@ -1143,7 +1201,18 @@ function anthropicStream(session, turn, body, msgId, signal, tools = safeNormali
             return null
           }
           if (/^[ \t\r\n]*$/.test(textBuffer)) {
-            if (final) textBuffer = ""
+            if (final) {
+              if (emittedVisibleText && textBuffer) emitText(textBuffer)
+              textBuffer = ""
+            }
+            readyDsml = null
+            return null
+          }
+          const trailing = /[ \t\r\n]+$/.exec(textBuffer)
+          if (trailing) {
+            const safe = textBuffer.slice(0, trailing.index)
+            if (safe) emitText(safe)
+            textBuffer = trailing[0]
             readyDsml = null
             return null
           }
@@ -1264,11 +1333,11 @@ function anthropicStream(session, turn, body, msgId, signal, tools = safeNormali
               // responses and already-started answers unchanged.
               if (event.text && !open && content.length === 0 && body.stream !== false &&
                   process.env.CODEBUDDY_BRIDGE_THINKING_LEAD === "1") {
-                emitDelta("text", STREAM_THINKING_LEAD)
+                emitText(STREAM_THINKING_LEAD)
                 emittedOutput -= STREAM_THINKING_LEAD.length // not model output
               }
               emitDelta("thinking", event.text)
-            } else emitDelta("text", event.text)
+            } else emitText(event.text)
             continue
           }
           if (event.type === "usage") continue

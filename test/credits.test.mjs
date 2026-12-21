@@ -57,11 +57,19 @@ test('missing data and incomplete or repeated pages do not masquerade as zero ba
     async () => response([grant(10, 1, { CapacityUnit:'tokens' })]),
     async () => response(Array.from({length:100}, (_,i)=>grant(10, 1, { ResourceId:`r${i}` })), 101),
   ]) {
-    const usage = await creditUsage(token('A'), { now, fetch })
+    let calls = 0
+    const usage = await creditUsage(token('A'), { now, origin: PUBLIC, fetch: async (...args) => {
+      calls++
+      return fetch(...args)
+    } })
     assert.ok(usage.error)
+    assert.notEqual(calls, 0, 'the simulated meter must actually be reached')
+    assert.doesNotMatch(usage.error, /暂不支持积分查询/)
     assert.equal(usage.windows, undefined)
   }
-  const empty = await creditUsage(token('A'), { now, origin: PUBLIC, fetch:async()=>response([grant(100,0)]) })
+  let emptyCalls = 0
+  const empty = await creditUsage(token('A'), { now, origin: PUBLIC, fetch:async()=>{ emptyCalls++; return response([grant(100,0)]) } })
+  assert.equal(emptyCalls, 1)
   assert.equal(empty.windows[0].used, 100, 'an explicit zero remainder is valid')
 })
 
@@ -72,8 +80,14 @@ test('authentication and transport errors retain the account and do not expose u
     async () => { throw new Error('SECRET') },
     async () => new Response(JSON.stringify({code:123, message:'SECRET'})),
   ]) {
-    const usage = await creditUsage(token('A'), { now, fetch })
+    let calls = 0
+    const usage = await creditUsage(token('A'), { now, origin: PUBLIC, fetch: async (...args) => {
+      calls++
+      return fetch(...args)
+    } })
+    assert.equal(calls, 1, 'the simulated error must actually be reached')
     assert.ok(usage.error)
+    assert.doesNotMatch(usage.error, /暂不支持积分查询/)
     assert.equal(usage.signIn, 'kept')
     assert.doesNotMatch(JSON.stringify(usage), /SECRET/)
     assert.equal(usage.windows, undefined)
