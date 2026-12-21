@@ -615,7 +615,16 @@ const DSML_TAG = /^<\s*(?:tool_calls?|function_calls?|invoke\b|parameter\b)/i
 const DSML_WORDS = ["dsml", "tool_call", "tool_calls", "function_call", "function_calls", "invoke", "parameter"]
 const DSML_OPEN_RE = /^<\s*(?:[|｜][|\s｜]*DSML[|\s｜]*(calls|function_calls|tool_calls)|(function_calls|tool_calls))\s*>/i
 const DSML_ATTR_TEXT = String.raw`((?:[^>"']|"[^"]*"|'[^']*')*)`
-const DSML_MAX_CHARS = 256 * 1024
+// The DSML hold/parse limit is 256 KiB of UTF-8 text (262144 bytes), not
+// 262144 UTF-16 code units. UTF-8 length is always at least the UTF-16 length
+// and at most three times it, so most checks avoid encoding the whole string.
+const DSML_MAX_BYTES = 256 * 1024
+
+function dsmlSizeWithin(text, max = DSML_MAX_BYTES) {
+  if (text.length > max) return false
+  if (text.length * 3 <= max) return true
+  return Buffer.byteLength(text, "utf8") <= max
+}
 
 function isDsmlStart(text) {
   return !text.startsWith("<") ? false : DSML_START.test(text) || DSML_TAG.test(text)
@@ -763,43 +772,40 @@ function parseDsmlParamValue(raw, stringFlag, schemaProp) {
   return { ok: true, value: raw }
 }
 
-export function parseDsmlToolCalls(text, tools) {
-  if (typeof text !== "string" || !Array.isArray(tools) || !tools.length) return null
-  const source = text.trim()
-  const openMatch = DSML_OPEN_RE.exec(source)
+function parseDsmlContainerAt(source, pos, tools) {
+  const openMatch = DSML_OPEN_RE.exec(source.slice(pos))
   if (!openMatch) return null
   const openKind = (openMatch[1] ?? openMatch[2] ?? "").toLowerCase()
   if (!openKind) return null
-  let pos = openMatch[0].length
+  let cursor = pos + openMatch[0].length
   const calls = []
   for (;;) {
-    pos = skipDsmlWhitespace(source, pos)
-    if (pos >= source.length) return null
-    const closeLen = dsmlCloseTagLengthAt(source, pos, openKind)
+    cursor = skipDsmlWhitespace(source, cursor)
+    if (cursor >= source.length) return null
+    const closeLen = dsmlCloseTagLengthAt(source, cursor, openKind)
     if (closeLen) {
-      pos += closeLen
-      if (source.slice(pos).trim()) return null
-      return calls.length ? calls : null
+      cursor += closeLen
+      return calls.length ? { calls, end: cursor } : null
     }
-    const invokeMatch = matchDsmlOpenTagAt(source, pos, "invoke")
+    const invokeMatch = matchDsmlOpenTagAt(source, cursor, "invoke")
     if (!invokeMatch) return null
     const invokeAttrs = parseDsmlAttributes(invokeMatch[1])
     if (!invokeAttrs || invokeAttrs.size !== 1 || !invokeAttrs.has("name")) return null
     const rawName = invokeAttrs.get("name")
     const tool = rawName ? resolveDeclaredTool(rawName, tools) : null
     if (!tool) return null
-    pos += invokeMatch[0].length
+    cursor += invokeMatch[0].length
 
     const args = {}
     for (;;) {
-      pos = skipDsmlWhitespace(source, pos)
-      if (pos >= source.length) return null
-      const invokeClose = dsmlCloseTagLengthAt(source, pos, "invoke")
+      cursor = skipDsmlWhitespace(source, cursor)
+      if (cursor >= source.length) return null
+      const invokeClose = dsmlCloseTagLengthAt(source, cursor, "invoke")
       if (invokeClose) {
-        pos += invokeClose
+        cursor += invokeClose
         break
       }
-      const paramMatch = matchDsmlOpenTagAt(source, pos, "parameter")
+      const paramMatch = matchDsmlOpenTagAt(source, cursor, "parameter")
       if (!paramMatch) return null
       const paramAttrs = parseDsmlAttributes(paramMatch[1])
       if (!paramAttrs) return null
@@ -810,11 +816,11 @@ export function parseDsmlToolCalls(text, tools) {
       if (!paramName || Object.hasOwn(args, paramName)) return null
       const stringFlag = paramAttrs.has("string") ? paramAttrs.get("string").toLowerCase() : null
       if (stringFlag !== null && stringFlag !== "true" && stringFlag !== "false") return null
-      pos += paramMatch[0].length
-      const closeParam = findDsmlCloseTag(source, pos, "parameter")
+      cursor += paramMatch[0].length
+      const closeParam = findDsmlCloseTag(source, cursor, "parameter")
       if (!closeParam) return null
-      const rawValue = source.slice(pos, pos + closeParam.index)
-      pos += closeParam.index + closeParam.end
+      const rawValue = source.slice(cursor, cursor + closeParam.index)
+      cursor += closeParam.index + closeParam.end
       const schemaProp = tool.inputSchema?.properties?.[paramName]
       const converted = parseDsmlParamValue(rawValue, stringFlag, schemaProp)
       if (!converted.ok) return null
@@ -822,6 +828,24 @@ export function parseDsmlToolCalls(text, tools) {
     }
     calls.push({ id: toolCallId(), name: tool.name, args })
   }
+}
+
+// Parse one or more whitespace-separated DSML containers. Every container
+// must be complete and valid, and no non-whitespace text may follow; otherwise
+// the whole candidate falls back to text.
+export function parseDsmlToolCalls(text, tools) {
+  if (typeof text !== "string" || !Array.isArray(tools) || !tools.length) return null
+  const source = text.trim()
+  if (!source) return null
+  const calls = []
+  let pos = 0
+  while (pos < source.length) {
+    const parsed = parseDsmlContainerAt(source, pos, tools)
+    if (!parsed) return null
+    calls.push(...parsed.calls)
+    pos = skipDsmlWhitespace(source, parsed.end)
+  }
+  return calls.length ? calls : null
 }
 
 function dsmlRestInfo(rest) {
@@ -839,34 +863,58 @@ function dsmlRestInfo(rest) {
   return null
 }
 
-// Find the container's own closing tag. Parameter bodies are raw text, so a
-// literal `</calls>` inside a parameter value is not the container's end.
+function findClosedMalformedEnd(rest, pos, openKind) {
+  const close = findDsmlCloseTag(rest, pos, openKind)
+  if (!close) return null
+  return { end: pos + close.index + close.end, valid: false }
+}
+
+// Find a container's own closing tag. A structurally valid container returns
+// its strict end; a closed but malformed candidate still gets an explicit end
+// so scanning can resume with the text after it. Only truly unfinished input
+// returns null.
 function findDsmlCloseEnd(rest, openKind, openLen) {
   let pos = openLen
   for (;;) {
     pos = skipDsmlWhitespace(rest, pos)
-    if (pos >= rest.length) return 0
+    if (pos >= rest.length) return null
     const closeLen = dsmlCloseTagLengthAt(rest, pos, openKind)
-    if (closeLen) return pos + closeLen
+    if (closeLen) return { end: pos + closeLen, valid: true }
     const invokeMatch = matchDsmlOpenTagAt(rest, pos, "invoke")
-    if (!invokeMatch) return 0
+    if (!invokeMatch) return findClosedMalformedEnd(rest, pos, openKind)
     pos += invokeMatch[0].length
     for (;;) {
       pos = skipDsmlWhitespace(rest, pos)
-      if (pos >= rest.length) return 0
+      if (pos >= rest.length) return null
       const invokeClose = dsmlCloseTagLengthAt(rest, pos, "invoke")
       if (invokeClose) {
         pos += invokeClose
         break
       }
       const paramMatch = matchDsmlOpenTagAt(rest, pos, "parameter")
-      if (!paramMatch) return 0
+      if (!paramMatch) return findClosedMalformedEnd(rest, pos, openKind)
       pos += paramMatch[0].length
       const closeParam = findDsmlCloseTag(rest, pos, "parameter")
-      if (!closeParam) return 0
+      // A literal `</calls>` may still arrive inside the open parameter value,
+      // so without its close tag we cannot call this candidate malformed yet.
+      if (!closeParam) return null
       pos += closeParam.index + closeParam.end
     }
   }
+}
+
+function readDsmlContainer(buffer, pos, tools) {
+  const rest = buffer.slice(pos)
+  const info = dsmlRestInfo(rest)
+  if (!info) return { status: "none" }
+  if (info.kind === "partial") return { status: "incomplete" }
+  const closed = findDsmlCloseEnd(rest, info.openKind, info.openLen)
+  if (!closed) return { status: "incomplete" }
+  const end = pos + closed.end
+  const candidate = rest.slice(0, closed.end)
+  const calls = closed.valid && dsmlSizeWithin(candidate) ? parseDsmlToolCalls(candidate, tools) : null
+  if (!calls || !calls.length) return { status: "invalid", end }
+  return { status: "valid", calls, end }
 }
 
 function safeNormalizeTools(body) {
@@ -1136,7 +1184,7 @@ function anthropicStream(session, turn, body, msgId, signal, tools = safeNormali
               const info = dsmlRestInfo(rest)
               if (info) {
                 if (info.kind === "partial") {
-                  if (!final && rest.length <= DSML_MAX_CHARS) {
+                  if (!final && dsmlSizeWithin(rest)) {
                     held = i
                     readyDsml = null
                     break
@@ -1146,9 +1194,53 @@ function anthropicStream(session, turn, body, msgId, signal, tools = safeNormali
                   readyDsml = null
                   return null
                 }
-                const closeEnd = findDsmlCloseEnd(rest, info.openKind, info.openLen)
-                if (!closeEnd) {
-                  if (!final && rest.length <= DSML_MAX_CHARS) {
+                // Gather a run of whitespace-separated, fully closed containers.
+                // A run is converted only if every container validates; a
+                // malformed closed candidate is emitted as text by itself and
+                // scanning resumes after it.
+                let cursor = i
+                let chainCalls = []
+                let chainEnd = i
+                let failedEnd = null
+                let incomplete = false
+                let validChain = true
+                for (;;) {
+                  const parsed = readDsmlContainer(textBuffer, cursor, tools)
+                  if (parsed.status === "incomplete") {
+                    incomplete = true
+                    break
+                  }
+                  if (parsed.status !== "valid") {
+                    failedEnd = parsed.end ?? chainEnd
+                    validChain = false
+                    break
+                  }
+                  if (!dsmlSizeWithin(textBuffer.slice(i, parsed.end))) {
+                    failedEnd = parsed.end
+                    validChain = false
+                    break
+                  }
+                  chainCalls.push(...parsed.calls)
+                  chainEnd = parsed.end
+                  let next = parsed.end
+                  while (next < textBuffer.length && /\s/.test(textBuffer[next])) next++
+                  if (next >= textBuffer.length) break
+                  const nextInfo = dsmlRestInfo(textBuffer.slice(next))
+                  if (nextInfo?.kind === "container") {
+                    cursor = next
+                    continue
+                  }
+                  if (nextInfo?.kind === "partial") {
+                    incomplete = true
+                    break
+                  }
+                  // Trailing prose or non-DSML markup invalidates the whole run.
+                  failedEnd = chainEnd
+                  validChain = false
+                  break
+                }
+                if (incomplete) {
+                  if (!final && dsmlSizeWithin(rest)) {
                     held = i
                     readyDsml = null
                     break
@@ -1158,34 +1250,24 @@ function anthropicStream(session, turn, body, msgId, signal, tools = safeNormali
                   readyDsml = null
                   return null
                 }
-                const candidateText = rest.slice(0, closeEnd)
-                const after = rest.slice(closeEnd)
-                const afterNonWs = /[^ \t\r\n]/.test(after)
-                const calls = afterNonWs || closeEnd > DSML_MAX_CHARS ? null : parseDsmlToolCalls(candidateText, tools)
-                if (!calls) {
-                  if (afterNonWs) {
-                    const cut = i + closeEnd
-                    emitFallbackText(textBuffer.slice(0, cut), true)
-                    textBuffer = after
-                    readyDsml = null
-                    restart = true
-                    break
-                  }
-                  emitFallbackText(textBuffer, true)
-                  textBuffer = ""
+                if (!validChain) {
+                  const cut = failedEnd
+                  emitFallbackText(textBuffer.slice(0, cut), true)
+                  textBuffer = textBuffer.slice(cut)
                   readyDsml = null
-                  return null
+                  restart = true
+                  break
                 }
                 if (!final) {
                   held = i
-                  readyDsml = { calls }
+                  readyDsml = { calls: chainCalls }
                   break
                 }
                 const before = textBuffer.slice(0, i)
                 if (/[^ \t\r\n]/.test(before)) emitFallbackText(before)
                 textBuffer = ""
                 readyDsml = null
-                return calls
+                return chainCalls
               }
             }
             advanceTextChar(st, ch)

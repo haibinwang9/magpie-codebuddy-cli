@@ -606,6 +606,243 @@ test("DSML candidate length cap and literal closing tags agree across splits", a
   }
 })
 
+test("consecutive standalone DSML containers emit every call in order across splits", async () => {
+  const tools = [
+    { name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } },
+    {
+      name: "web_search",
+      inputSchema: {
+        type: "object",
+        properties: { queries: { type: "array" }, numResults: { type: "number" } },
+      },
+    },
+  ]
+  const bar = "\uff5c"
+  const callsTag = `<${bar}DSML${bar} calls>`
+  const closeCalls = `</${bar}DSML${bar} calls>`
+  const invoke = (name, body) => `<${bar}DSML${bar} invoke name="${name}">${body}</${bar}DSML${bar} invoke>`
+  const param = (attrs, value) => `<${bar}DSML${bar} parameter ${attrs}>${value}</${bar}DSML${bar} parameter>`
+  const wrap = (command) => callsTag + invoke("bash", param('name="command" string="true"', command)) + closeCalls
+  const webCall = callsTag + invoke("web_search",
+    param('name="queries"', '["a","b"]') + param('name="numResults" string="false"', "10")) + closeCalls
+  const D1 = wrap("first-input")
+  const D2 = wrap("second-input")
+
+  const check = async (text, expectedInputs, expectedText = "") => {
+    for (let cut = 0; cut <= text.length; cut++) {
+      const label = `split ${cut} of ${JSON.stringify(text.slice(0, 24))}`
+      const { blocks, events } = await replyToChunks([text.slice(0, cut), text.slice(cut)], tools)
+      const calls = blocks.filter((block) => block.type === "tool_use")
+      assert.equal(calls.length, expectedInputs.length, label)
+      assert.deepEqual(calls.map((call) => call.input), expectedInputs, label)
+      assert.equal(new Set(calls.map((call) => call.id)).size, calls.length, label)
+      for (const call of calls) assert.match(call.id, /^toolu_[0-9a-f]{24}$/, label)
+      assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), expectedText, label)
+      assert.equal(stopOf(events), expectedInputs.length ? "tool_use" : "end_turn", label)
+    }
+  }
+
+  for (const sep of ["\n", "\n\n", " ", "  ", "\t", "\r\n", "\n  \n"]) {
+    await check(D1 + sep + D2, [{ command: "first-input" }, { command: "second-input" }])
+  }
+  // Same tool and same arguments twice still produce two distinct calls.
+  await check(D1 + "\n" + D1, [{ command: "first-input" }, { command: "first-input" }])
+  // A different tool keeps its typed parameters and order.
+  await check(D1 + "\n" + webCall, [
+    { command: "first-input" },
+    { queries: ["a", "b"], numResults: 10 },
+  ])
+  await check(D1 + "\n" + D2 + "\n" + webCall, [
+    { command: "first-input" },
+    { command: "second-input" },
+    { queries: ["a", "b"], numResults: 10 },
+  ])
+  // More fragments than a binary split: char-by-char and fixed chunk sizes.
+  for (const size of [1, 2, 3, 5, 7, 13]) {
+    const text = D1 + "\n" + D2
+    const chunks = []
+    for (let i = 0; i < text.length; i += size) chunks.push(text.slice(i, i + size))
+    const { blocks, events } = await replyToChunks(chunks, tools)
+    const calls = blocks.filter((block) => block.type === "tool_use")
+    assert.equal(calls.length, 2, `chunk size ${size}`)
+    assert.deepEqual(calls.map((call) => call.input), [{ command: "first-input" }, { command: "second-input" }])
+    assert.equal(new Set(calls.map((call) => call.id)).size, 2, `chunk size ${size}`)
+    assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), "")
+    assert.equal(stopOf(events), "tool_use")
+  }
+  // Text before the run is preserved; trailing prose invalidates the whole run.
+  await check("Checking.\n\n" + D1 + "\n" + D2, [
+    { command: "first-input" },
+    { command: "second-input" },
+  ], "Checking.")
+  await check(D1 + "\n" + D2 + "\n说明", [], D1 + "\n" + D2 + "\n说明")
+  // Markdown examples with more than one container still stay byte-for-byte text.
+  for (const text of [
+    "```\n" + D1 + "\n" + D2 + "\n```",
+    "示例\n\n    " + D1 + "\n    " + D2,
+  ]) {
+    await check(text, [], text)
+  }
+})
+
+test("closed malformed DSML blocks stay text and do not swallow later DSML containers", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const bar = "\uff5c"
+  const callsTag = `<${bar}DSML${bar} calls>`
+  const closeCalls = `</${bar}DSML${bar} calls>`
+  const invoke = (name, body) => `<${bar}DSML${bar} invoke name="${name}">${body}</${bar}DSML${bar} invoke>`
+  const param = (attrs, value) => `<${bar}DSML${bar} parameter ${attrs}>${value}</${bar}DSML${bar} parameter>`
+  const D2 = callsTag + invoke("bash", param('name="command" string="true"', "second-input")) + closeCalls
+  const malformed = [
+    callsTag + "oops" + closeCalls,
+    callsTag + invoke("unknown", param('name="command" string="true"', "x")) + closeCalls,
+    callsTag + invoke("bash", "oops") + closeCalls,
+  ]
+  for (const block of malformed) {
+    const text = block + "\n\n" + D2
+    for (let cut = 0; cut <= text.length; cut++) {
+      const label = `split ${cut} of ${JSON.stringify(block)}`
+      const { blocks, events } = await replyToChunks([text.slice(0, cut), text.slice(cut)], tools)
+      const calls = blocks.filter((entry) => entry.type === "tool_use")
+      assert.equal(calls.length, 1, label)
+      assert.deepEqual(calls[0].input, { command: "second-input" }, label)
+      assert.match(calls[0].id, /^toolu_[0-9a-f]{24}$/, label)
+      assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), block, label)
+      assert.equal(stopOf(events), "tool_use", label)
+    }
+  }
+  // Trailing prose also keeps a later DSML container as text.
+  const withProse = malformed[0] + "\n\n" + D2 + "\n说明"
+  for (let cut = 0; cut <= withProse.length; cut++) {
+    const { blocks, events } = await replyToChunks([withProse.slice(0, cut), withProse.slice(cut)], tools)
+    assert.equal(blocks.filter((entry) => entry.type === "tool_use").length, 0)
+    assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), withProse)
+    assert.equal(stopOf(events), "end_turn")
+  }
+})
+
+test("DSML candidate limit is 256 KiB of UTF-8 bytes at exact boundaries", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const bar = "\uff5c"
+  const callsTag = `<${bar}DSML${bar} calls>`
+  const closeCalls = `</${bar}DSML${bar} calls>`
+  const invoke = (name, body) => `<${bar}DSML${bar} invoke name="${name}">${body}</${bar}DSML${bar} invoke>`
+  const param = (attrs, value) => `<${bar}DSML${bar} parameter ${attrs}>${value}</${bar}DSML${bar} parameter>`
+  const wrap = (command) => callsTag + invoke("bash", param('name="command" string="true"', command)) + closeCalls
+  const overhead = Buffer.byteLength(wrap(""), "utf8")
+  const make = (totalBytes, unit) => {
+    let content = totalBytes - overhead
+    let command
+    if (unit === "ascii") {
+      command = "a".repeat(content)
+    } else {
+      const han = Math.floor(content / 3)
+      command = "汉".repeat(han) + "a".repeat(content - han * 3)
+    }
+    const text = wrap(command)
+    assert.equal(Buffer.byteLength(text, "utf8"), totalBytes)
+    return { text, command }
+  }
+
+  for (const totalBytes of [262143, 262144, 262145]) {
+    for (const unit of ["ascii", "han"]) {
+      const { text, command } = make(totalBytes, unit)
+      const cuts = [...new Set(Array.from({ length: 9 }, (_, k) => Math.round((text.length * k) / 8)))]
+      for (const cut of [...cuts, null]) {
+        const chunks = cut === null ? [text] : [text.slice(0, cut), text.slice(cut)]
+        const label = `${unit} ${totalBytes} bytes split ${cut}`
+        const { blocks, events } = await replyToChunks(chunks, tools)
+        const calls = blocks.filter((block) => block.type === "tool_use")
+        if (totalBytes <= 262144) {
+          assert.equal(calls.length, 1, label)
+          assert.deepEqual(calls[0].input, { command }, label)
+          assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), "", label)
+          assert.equal(stopOf(events), "tool_use", label)
+        } else {
+          assert.equal(calls.length, 0, label)
+          assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), text, label)
+          assert.equal(stopOf(events), "end_turn", label)
+        }
+      }
+    }
+  }
+  // 262144 UTF-16 code units of Chinese text are far above 256 KiB of bytes.
+  const chinese = wrap("汉".repeat(262144))
+  const chineseResult = await replyToChunks([chinese.slice(0, 1000), chinese.slice(1000)], tools)
+  assert.equal(chineseResult.blocks.filter((block) => block.type === "tool_use").length, 0)
+  assert.equal(chineseResult.blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), chinese)
+  assert.equal(stopOf(chineseResult.events), "end_turn")
+
+  // Oversized but unfinished candidates fall back byte-for-byte too.
+  const openStart = callsTag + `<${bar}DSML${bar} invoke name="bash">` +
+    `<${bar}DSML${bar} parameter name="command" string="true">` + "a".repeat(262145)
+  for (const text of [
+    openStart,
+    openStart + `</${bar}DSML${bar} parameter></${bar}DSML${bar} invoke>`,
+    openStart + `</${bar}DSML${bar} parameter>`,
+  ]) {
+    for (const chunks of [[text], [text.slice(0, 100), text.slice(100)], [text.slice(0, 131072), text.slice(131072)]]) {
+      const { blocks, events } = await replyToChunks(chunks, tools)
+      assert.equal(blocks.filter((block) => block.type === "tool_use").length, 0)
+      assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), text)
+      assert.equal(stopOf(events), "end_turn")
+    }
+  }
+})
+
+test("MCP dedup keeps its decision across every split and with container runs", async () => {
+  const { _internal } = await import("../index.mjs")
+  const bar = "\uff5c"
+  const callsTag = `<${bar}DSML${bar} calls>`
+  const closeCalls = `</${bar}DSML${bar} calls>`
+  const wrap = (command) => callsTag +
+    `<${bar}DSML${bar} invoke name="bash"><${bar}DSML${bar} parameter name="command" string="true">` +
+    `${command}</${bar}DSML${bar} parameter></${bar}DSML${bar} invoke>` + closeCalls
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D = wrap("echo TEST")
+  const replyWithMcp = async (chunks, mcp) => {
+    const queue = chunks.map((text) => ({ type: "text", text }))
+    queue.push({ type: "tool-call", call: { id: "mcp_test", name: mcp.name, args: mcp.args, clientSeen: false } })
+    const session = {
+      sessionId: "test-session",
+      usage: { input: 0, output: 0, reasoning: 0, cacheRead: 0, credits: 0, contextUsed: 0, contextSize: 0 },
+      history: [],
+      async next() { return queue.shift() ?? null },
+      cancel() {},
+    }
+    const turn = {
+      streaming: false,
+      finished: false,
+      bridge: { finishTurn() {}, waitForTools() {}, pool: { release() {} }, retireTurn: async () => {} },
+    }
+    const body = {
+      model: "codebuddy-cli/hy3", stream: true,
+      messages: [{ role: "user", content: "hi" }],
+    }
+    const response = new Response(_internal.anthropicStream(session, turn, body, "msg_test", undefined, tools))
+    const events = parseEvents(await response.text())
+    return { events, blocks: blocksOf(events) }
+  }
+  const cases = [
+    { text: D, mcp: { name: "bash", args: { command: "echo TEST" } }, textOut: "" },
+    { text: "P\n\n" + D, mcp: { name: "bash", args: { command: "echo OTHER" } }, textOut: "P\n\n" + D },
+    { text: "P\n\n" + D + "\n说明", mcp: { name: "bash", args: { command: "echo OTHER" } }, textOut: "P\n\n" + D + "\n说明" },
+    { text: wrap("first") + "\n" + D, mcp: { name: "bash", args: { command: "echo TEST" } }, textOut: wrap("first") + "\n" + D },
+  ]
+  for (const item of cases) {
+    for (let cut = 0; cut <= item.text.length; cut++) {
+      const label = `split ${cut} of ${JSON.stringify(item.text.slice(0, 24))}`
+      const { blocks, events } = await replyWithMcp([item.text.slice(0, cut), item.text.slice(cut)], item.mcp)
+      const calls = blocks.filter((block) => block.type === "tool_use")
+      assert.equal(calls.length, 1, label)
+      assert.equal(calls[0].id, "mcp_test", label)
+      assert.deepEqual(calls[0].input, item.mcp.args, label)
+      assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), item.textOut, label)
+      assert.equal(stopOf(events), "tool_use", label)
+    }
+  }
+})
+
 test("DSML attribute parsing rejects ambiguous names, duplicates and lossy params", async () => {
   const { parseDsmlToolCalls } = await import("../index.mjs")
   const tools = [{
