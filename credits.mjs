@@ -1,6 +1,6 @@
 // Read-only CodeBuddy CN credit meter, using the credential Magpie scoped to
 // this account. No CLI process, generation, sign-in refresh or global login read.
-import { tokenIdentity, validToken } from './accounts.mjs'
+import { CN_ORIGIN, normalizeAuthOrigin, tokenIdentity, validToken } from './accounts.mjs'
 
 const ENDPOINT = 'https://www.codebuddy.cn/v2/billing/meter/get-user-resource'
 const PAGE_SIZE = 100
@@ -47,13 +47,17 @@ async function json(response) {
   }
 }
 
-export async function creditUsage(token, { uid, fetch: fetcher = globalThis.fetch, now = Date.now() } = {}) {
+export async function creditUsage(token, { uid, origin, fetch: fetcher = globalThis.fetch, now = Date.now() } = {}) {
   const identity = tokenIdentity(token)
   const base = { ...(identity.name ? { user: identity.name } : {}), signIn: 'kept' }
   const fail = error => ({ ...base, error })
   const access = validToken(token)
   const userId = uid || identity.uid
   if (!access) return fail('未配置 CodeBuddy 账号授权。')
+  // The public meter may only see credentials whose verified sign-in origin is
+  // the public site itself. Enterprise origins (and credentials with no
+  // recorded origin, including older accounts) never leave this check.
+  if (normalizeAuthOrigin(origin) !== CN_ORIGIN) return fail('该账号暂不支持积分查询。')
   if (typeof userId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(userId)) {
     return fail('此授权缺少账号标识，请重新授权后查询积分。')
   }

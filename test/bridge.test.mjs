@@ -82,6 +82,45 @@ function blocksOf(events) {
 
 const stopOf = (events) => (events ?? []).find((event) => event.type === "message_delta")?.delta?.stop_reason
 
+// Feed text chunks straight through the response stream, without spawning an
+// ACP process, so every possible split point can be checked cheaply.
+async function replyToChunks(chunks, tools, extraBody = {}) {
+  const { _internal } = await import("../index.mjs")
+  const queue = chunks.map((text) => ({ type: "text", text }))
+  queue.push({ type: "turn-end", stopReason: "end_turn" })
+  const session = {
+    sessionId: "test-session",
+    usage: { input: 0, output: 0, reasoning: 0, cacheRead: 0, credits: 0, contextUsed: 0, contextSize: 0 },
+    history: [],
+    async next() {
+      return queue.shift() ?? null
+    },
+    cancel() {},
+  }
+  const turn = {
+    streaming: false,
+    finished: false,
+    bridge: { finishTurn() {}, pool: { release() {} }, retireTurn: async () => {} },
+  }
+  const body = {
+    model: "codebuddy-cli/hy3", stream: true,
+    messages: [{ role: "user", content: "hi" }], ...extraBody,
+  }
+  const response = new Response(_internal.anthropicStream(session, turn, body, "msg_test", undefined, tools))
+  const text = await response.text()
+  const events = parseEvents(text)
+  return { events, blocks: blocksOf(events), text, session }
+}
+
+const DSML_BAR = "\uff5c"
+const dsmlTagOpen = (body) => `<${DSML_BAR}DSML${DSML_BAR} ${body}>`
+const dsmlTagClose = (name) => `</${DSML_BAR}DSML${DSML_BAR} ${name}>`
+const dsmlWrapBash = (command) =>
+  dsmlTagOpen("calls") +
+  dsmlTagOpen('invoke name="bash"') +
+  dsmlTagOpen('parameter name="command" string="true"') +
+  command + dsmlTagClose("parameter") + dsmlTagClose("invoke") + dsmlTagClose("calls")
+
 test("adaptive high reaches the CLI without reusing a low-effort spare", async (t) => {
   const recordsDir = mkdtempSync(join(tmpdir(), "cbc-effort-"))
   const argvRecord = join(recordsDir, "argv.jsonl")
@@ -324,6 +363,1023 @@ test("a paragraph break inside a normal answer is kept", async (t) => {
   })
   assert.equal(status, 200)
   assert.equal(blocksOf(events).filter((block) => block.type === "text").map((block) => block.text).join(""), "first\n\nsecond")
+})
+
+test("streamed DSML tool call becomes tool_use with a unique toolu_ id", async (t) => {
+  const { dir, launcher } = fakeLaunch({
+    prompts: [{
+      thinking: ["need date"],
+      text: [
+        "\n\n",
+        "<", "｜｜DSML｜｜", " calls", ">\n",
+        "<", "｜｜DSML｜｜", " invoke", " name", "=\"", "Bash", "\">\n",
+        "<", "｜｜DSML｜｜", " parameter", " name", "=\"command\" string=\"true\">",
+        "date",
+        "</", "｜｜DSML｜｜", " parameter", ">\n",
+        "<", "｜｜DSML｜｜", " parameter", " name", "=\"description\" string=\"true\">",
+        "Show date",
+        "</", "｜｜DSML｜｜", " parameter", ">\n",
+        "</", "｜｜DSML｜｜", " invoke", ">\n",
+        "</", "｜｜DSML｜｜", " calls", ">",
+      ],
+    }],
+  })
+  process.env.CODEBUDDY_PATH = launcher
+  const { CodeBuddyCliPlugin } = await import("../index.mjs")
+  const hooks = await CodeBuddyCliPlugin()
+  t.after(async () => {
+    await hooks.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const { status, events } = await ask(hooks, {
+    model: "codebuddy-cli/hy3",
+    max_tokens: 100,
+    stream: true,
+    thinking: { type: "enabled", budget_tokens: 1024 },
+    tools: [{ name: "bash", description: "run bash", input_schema: { type: "object", properties: { command: { type: "string" } } } }],
+    messages: [{ role: "user", content: "date?" }],
+  })
+  assert.equal(status, 200)
+  const blocks = blocksOf(events)
+  assert.deepEqual(blocks.map((block) => block.type), ["thinking", "tool_use"])
+  assert.equal(blocks[1].name, "bash")
+  assert.match(blocks[1].id, /^toolu_[0-9a-f]{24}$/)
+  assert.deepEqual(blocks[1].input, { command: "date", description: "Show date" })
+  const stopEvent = events.find((e) => e.type === "message_delta")
+  assert.equal(stopEvent?.delta?.stop_reason, "tool_use")
+})
+
+test("parallel DSML invokes emit distinct toolu_ ids and coerce typed params", async (t) => {
+  const { parseDsmlToolCalls } = await import("../index.mjs")
+  const tools = [
+    { name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } },
+    {
+      name: "web_search",
+      inputSchema: {
+        type: "object",
+        properties: {
+          queries: { type: "array" },
+          numResults: { type: "number" },
+        },
+      },
+    },
+  ]
+  const raw = [
+    "<｜｜DSML｜｜ calls>",
+    '<｜｜DSML｜｜ invoke name="Bash">',
+    '<｜｜DSML｜｜ parameter name="command" string="true">123</｜｜DSML｜｜ parameter>',
+    "</｜｜DSML｜｜ invoke>",
+    '<｜｜DSML｜｜ invoke name="web_search">',
+    '<｜｜DSML｜｜ parameter name="queries">["a","b"]</｜｜DSML｜｜ parameter>',
+    '<｜｜DSML｜｜ parameter name="numResults" string="false">10</｜｜DSML｜｜ parameter>',
+    "</｜｜DSML｜｜ invoke>",
+    "</｜｜DSML｜｜ calls>",
+  ].join("\n")
+  const calls = parseDsmlToolCalls(raw, tools)
+  assert.equal(calls.length, 2)
+  assert.match(calls[0].id, /^toolu_[0-9a-f]{24}$/)
+  assert.match(calls[1].id, /^toolu_[0-9a-f]{24}$/)
+  assert.notEqual(calls[0].id, calls[1].id)
+  assert.equal(calls[0].name, "bash")
+  assert.deepEqual(calls[0].args, { command: "123" })
+  assert.equal(calls[1].name, "web_search")
+  assert.deepEqual(calls[1].args, { queries: ["a", "b"], numResults: 10 })
+  // Undeclared tool must be rejected so prose/unknown names stay as text.
+  assert.equal(parseDsmlToolCalls(raw.replace('name="Bash"', 'name="UnknownTool"'), tools), null)
+  // Empty container must be rejected.
+  assert.equal(parseDsmlToolCalls("<｜DSML｜ calls></｜DSML｜ calls>", tools), null)
+})
+
+test("quoted DSML in prose and DSML followed by trailing prose stay text", async (t) => {
+  const dsml = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="bash">\n<｜DSML｜ parameter name="command" string="true">echo hi</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'
+  const tools = [{ name: "bash", input_schema: { type: "object", properties: { command: { type: "string" } } } }]
+
+  const f1 = fakeLaunch({ prompts: [{ text: ["Example: `", dsml, "`"] }] })
+  process.env.CODEBUDDY_PATH = f1.launcher
+  const { CodeBuddyCliPlugin } = await import("../index.mjs")
+  const h1 = await CodeBuddyCliPlugin()
+  t.after(async () => {
+    await h1.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(f1.dir, { recursive: true, force: true })
+  })
+  const first = await ask(h1, {
+    model: "codebuddy-cli/hy3", max_tokens: 100, stream: true, tools,
+    messages: [{ role: "user", content: "show example 1" }],
+  })
+  assert.equal(first.status, 200)
+  assert.deepEqual(blocksOf(first.events).map((b) => b.type), ["text"])
+  assert.ok(blocksOf(first.events)[0].text.includes(dsml))
+
+  const f2 = fakeLaunch({ prompts: [{ text: ["\n\n", dsml, " is the format."] }] })
+  process.env.CODEBUDDY_PATH = f2.launcher
+  const h2 = await CodeBuddyCliPlugin()
+  t.after(async () => {
+    await h2.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(f2.dir, { recursive: true, force: true })
+  })
+  const second = await ask(h2, {
+    model: "codebuddy-cli/hy3", max_tokens: 100, stream: true, tools,
+    messages: [{ role: "user", content: "show example 2" }],
+  })
+  assert.equal(second.status, 200)
+  assert.deepEqual(blocksOf(second.events).map((b) => b.type), ["text"])
+  assert.ok(blocksOf(second.events)[0].text.includes("is the format."))
+})
+
+test("DSML after newline or HTML in same chunk converts without duplicate ids across turns", async (t) => {
+  const dsml = '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="bash">\n<｜｜DSML｜｜ parameter name="command" string="true">pwd</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'
+  const tools = [{ name: "bash", input_schema: { type: "object", properties: { command: { type: "string" } } } }]
+
+  const f1 = fakeLaunch({ prompts: [{ text: ["Checking.\n", dsml] }] })
+  process.env.CODEBUDDY_PATH = f1.launcher
+  const { CodeBuddyCliPlugin } = await import("../index.mjs")
+  const h1 = await CodeBuddyCliPlugin()
+  t.after(async () => {
+    await h1.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(f1.dir, { recursive: true, force: true })
+  })
+  const r1 = await ask(h1, {
+    model: "codebuddy-cli/hy3", max_tokens: 100, stream: true, tools,
+    messages: [{ role: "user", content: "turn 1" }],
+  })
+
+  const f2 = fakeLaunch({ prompts: [{ text: ["<div>ok</div>\n\n" + dsml] }] })
+  process.env.CODEBUDDY_PATH = f2.launcher
+  const h2 = await CodeBuddyCliPlugin()
+  t.after(async () => {
+    await h2.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(f2.dir, { recursive: true, force: true })
+  })
+  const r2 = await ask(h2, {
+    model: "codebuddy-cli/hy3", max_tokens: 100, stream: true, tools,
+    messages: [{ role: "user", content: "turn 2" }],
+  })
+  const b1 = blocksOf(r1.events)
+  const b2 = blocksOf(r2.events)
+  const t1 = b1.find((b) => b.type === "tool_use")
+  const t2 = b2.find((b) => b.type === "tool_use")
+
+
+  assert.ok(t1 && t2)
+  assert.match(t1.id, /^toolu_[0-9a-f]{24}$/)
+  assert.match(t2.id, /^toolu_[0-9a-f]{24}$/)
+  assert.notEqual(t1.id, t2.id)
+  assert.deepEqual(t1.input, { command: "pwd" })
+  assert.deepEqual(t2.input, { command: "pwd" })
+  assert.equal(b1.filter((b) => b.type === "text").map((b) => b.text).join(""), "Checking.")
+  assert.equal(b2.filter((b) => b.type === "text").map((b) => b.text).join(""), "<div>ok</div>")
+})
+
+test("four-space and tab indented Markdown examples never become tool calls", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D = '<｜DSML｜ calls><｜DSML｜ invoke name="bash"><｜DSML｜ parameter name="command" string="true">echo TEST</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'
+  for (const text of ["示例\n\n    " + D, "示例\n\n\t" + D, "     " + D]) {
+    for (let cut = 0; cut <= text.length; cut++) {
+      const { blocks, events } = await replyToChunks([text.slice(0, cut), text.slice(cut)], tools)
+      const label = `split ${cut} of ${JSON.stringify(text.slice(0, 12))}`
+      assert.equal(blocks.filter((block) => block.type === "tool_use").length, 0, label)
+      assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), text, label)
+      assert.equal(stopOf(events), "end_turn", label)
+    }
+  }
+})
+
+test("thinking text sent as the answer keeps line and code context", async (t) => {
+  const D = '<｜DSML｜ calls><｜DSML｜ invoke name="bash"><｜DSML｜ parameter name="command" string="true">echo TEST</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'
+  const tools = [{
+    name: "bash", description: "run bash",
+    input_schema: { type: "object", properties: { command: { type: "string" } } },
+  }]
+  const { dir, launcher } = fakeLaunch({ prompts: [{ thinking: ["Example: "], text: [D] }] })
+  process.env.CODEBUDDY_PATH = launcher
+  const { CodeBuddyCliPlugin } = await import("../index.mjs")
+  const hooks = await CodeBuddyCliPlugin()
+  try {
+    const { status, events } = await ask(hooks, {
+      model: "codebuddy-cli/hy3", max_tokens: 100, stream: true, tools,
+      messages: [{ role: "user", content: "format example" }],
+    })
+    assert.equal(status, 200)
+    const blocks = blocksOf(events)
+    assert.equal(blocks.filter((block) => block.type === "tool_use").length, 0)
+    assert.equal(stopOf(events), "end_turn")
+    assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), "Example: " + D)
+  } finally {
+    await hooks.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("the same text before a converted call is independent of newline splitting", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D = '<｜DSML｜ calls><｜DSML｜ invoke name="bash"><｜DSML｜ parameter name="command" string="true">pwd</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'
+  const text = "Checking.\n\n" + D
+  for (let cut = 0; cut <= text.length; cut++) {
+    const { blocks, events } = await replyToChunks([text.slice(0, cut), text.slice(cut)], tools)
+    const calls = blocks.filter((block) => block.type === "tool_use")
+    assert.equal(calls.length, 1, `split ${cut}`)
+    assert.deepEqual(calls[0].input, { command: "pwd" })
+    assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), "Checking.", `split ${cut}`)
+    assert.equal(stopOf(events), "tool_use")
+  }
+})
+
+test("DSML candidate length cap and literal closing tags agree across splits", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const wrap = (command) => `<｜DSML｜ calls><｜DSML｜ invoke name="bash"><｜DSML｜ parameter name="command" string="true">${command}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>`
+
+  const huge = wrap("z".repeat(262145))
+  for (const chunks of [[huge], [huge.slice(0, -18), huge.slice(-18)]]) {
+    const { blocks, events } = await replyToChunks(chunks, tools)
+    assert.equal(blocks.filter((block) => block.type === "tool_use").length, 0)
+    assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), huge)
+    assert.equal(stopOf(events), "end_turn")
+  }
+
+  for (const command of ["literal </calls> tag", "literal </invoke> tag"]) {
+    const text = wrap(command)
+    for (let cut = 0; cut <= text.length; cut++) {
+      const { blocks, events } = await replyToChunks([text.slice(0, cut), text.slice(cut)], tools)
+      const calls = blocks.filter((block) => block.type === "tool_use")
+      assert.equal(calls.length, 1, `split ${cut} of ${command}`)
+      assert.deepEqual(calls[0].input, { command })
+      assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), "", `split ${cut}`)
+      assert.equal(stopOf(events), "tool_use")
+    }
+  }
+})
+
+test("consecutive standalone DSML containers emit every call in order across splits", async () => {
+  const tools = [
+    { name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } },
+    {
+      name: "web_search",
+      inputSchema: {
+        type: "object",
+        properties: { queries: { type: "array" }, numResults: { type: "number" } },
+      },
+    },
+  ]
+  const bar = "\uff5c"
+  const callsTag = `<${bar}DSML${bar} calls>`
+  const closeCalls = `</${bar}DSML${bar} calls>`
+  const invoke = (name, body) => `<${bar}DSML${bar} invoke name="${name}">${body}</${bar}DSML${bar} invoke>`
+  const param = (attrs, value) => `<${bar}DSML${bar} parameter ${attrs}>${value}</${bar}DSML${bar} parameter>`
+  const wrap = (command) => callsTag + invoke("bash", param('name="command" string="true"', command)) + closeCalls
+  const webCall = callsTag + invoke("web_search",
+    param('name="queries"', '["a","b"]') + param('name="numResults" string="false"', "10")) + closeCalls
+  const D1 = wrap("first-input")
+  const D2 = wrap("second-input")
+
+  const check = async (text, expectedInputs, expectedText = "") => {
+    for (let cut = 0; cut <= text.length; cut++) {
+      const label = `split ${cut} of ${JSON.stringify(text.slice(0, 24))}`
+      const { blocks, events } = await replyToChunks([text.slice(0, cut), text.slice(cut)], tools)
+      const calls = blocks.filter((block) => block.type === "tool_use")
+      assert.equal(calls.length, expectedInputs.length, label)
+      assert.deepEqual(calls.map((call) => call.input), expectedInputs, label)
+      assert.equal(new Set(calls.map((call) => call.id)).size, calls.length, label)
+      for (const call of calls) assert.match(call.id, /^toolu_[0-9a-f]{24}$/, label)
+      assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), expectedText, label)
+      assert.equal(stopOf(events), expectedInputs.length ? "tool_use" : "end_turn", label)
+    }
+  }
+
+  for (const sep of ["\n", "\n\n", " ", "  ", "\t", "\r\n", "\n  \n"]) {
+    await check(D1 + sep + D2, [{ command: "first-input" }, { command: "second-input" }])
+  }
+  // Same tool and same arguments twice still produce two distinct calls.
+  await check(D1 + "\n" + D1, [{ command: "first-input" }, { command: "first-input" }])
+  // A different tool keeps its typed parameters and order.
+  await check(D1 + "\n" + webCall, [
+    { command: "first-input" },
+    { queries: ["a", "b"], numResults: 10 },
+  ])
+  await check(D1 + "\n" + D2 + "\n" + webCall, [
+    { command: "first-input" },
+    { command: "second-input" },
+    { queries: ["a", "b"], numResults: 10 },
+  ])
+  // More fragments than a binary split: char-by-char and fixed chunk sizes.
+  for (const size of [1, 2, 3, 5, 7, 13]) {
+    const text = D1 + "\n" + D2
+    const chunks = []
+    for (let i = 0; i < text.length; i += size) chunks.push(text.slice(i, i + size))
+    const { blocks, events } = await replyToChunks(chunks, tools)
+    const calls = blocks.filter((block) => block.type === "tool_use")
+    assert.equal(calls.length, 2, `chunk size ${size}`)
+    assert.deepEqual(calls.map((call) => call.input), [{ command: "first-input" }, { command: "second-input" }])
+    assert.equal(new Set(calls.map((call) => call.id)).size, 2, `chunk size ${size}`)
+    assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), "")
+    assert.equal(stopOf(events), "tool_use")
+  }
+  // Text before the run is preserved; trailing prose invalidates the whole run.
+  await check("Checking.\n\n" + D1 + "\n" + D2, [
+    { command: "first-input" },
+    { command: "second-input" },
+  ], "Checking.")
+  await check(D1 + "\n" + D2 + "\n说明", [], D1 + "\n" + D2 + "\n说明")
+  // Markdown examples with more than one container still stay byte-for-byte text.
+  for (const text of [
+    "```\n" + D1 + "\n" + D2 + "\n```",
+    "示例\n\n    " + D1 + "\n    " + D2,
+  ]) {
+    await check(text, [], text)
+  }
+})
+
+test("closed malformed DSML blocks stay text and do not swallow later DSML containers", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const bar = "\uff5c"
+  const callsTag = `<${bar}DSML${bar} calls>`
+  const closeCalls = `</${bar}DSML${bar} calls>`
+  const invoke = (name, body) => `<${bar}DSML${bar} invoke name="${name}">${body}</${bar}DSML${bar} invoke>`
+  const param = (attrs, value) => `<${bar}DSML${bar} parameter ${attrs}>${value}</${bar}DSML${bar} parameter>`
+  const D2 = callsTag + invoke("bash", param('name="command" string="true"', "second-input")) + closeCalls
+  const malformed = [
+    callsTag + "oops" + closeCalls,
+    callsTag + invoke("unknown", param('name="command" string="true"', "x")) + closeCalls,
+    callsTag + invoke("bash", "oops") + closeCalls,
+  ]
+  for (const block of malformed) {
+    const text = block + "\n\n" + D2
+    for (let cut = 0; cut <= text.length; cut++) {
+      const label = `split ${cut} of ${JSON.stringify(block)}`
+      const { blocks, events } = await replyToChunks([text.slice(0, cut), text.slice(cut)], tools)
+      const calls = blocks.filter((entry) => entry.type === "tool_use")
+      assert.equal(calls.length, 1, label)
+      assert.deepEqual(calls[0].input, { command: "second-input" }, label)
+      assert.match(calls[0].id, /^toolu_[0-9a-f]{24}$/, label)
+      assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), block, label)
+      assert.equal(stopOf(events), "tool_use", label)
+    }
+  }
+  // Trailing prose also keeps a later DSML container as text.
+  const withProse = malformed[0] + "\n\n" + D2 + "\n说明"
+  for (let cut = 0; cut <= withProse.length; cut++) {
+    const { blocks, events } = await replyToChunks([withProse.slice(0, cut), withProse.slice(cut)], tools)
+    assert.equal(blocks.filter((entry) => entry.type === "tool_use").length, 0)
+    assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), withProse)
+    assert.equal(stopOf(events), "end_turn")
+  }
+})
+
+test("DSML candidate limit is 256 KiB of UTF-8 bytes at exact boundaries", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const bar = "\uff5c"
+  const callsTag = `<${bar}DSML${bar} calls>`
+  const closeCalls = `</${bar}DSML${bar} calls>`
+  const invoke = (name, body) => `<${bar}DSML${bar} invoke name="${name}">${body}</${bar}DSML${bar} invoke>`
+  const param = (attrs, value) => `<${bar}DSML${bar} parameter ${attrs}>${value}</${bar}DSML${bar} parameter>`
+  const wrap = (command) => callsTag + invoke("bash", param('name="command" string="true"', command)) + closeCalls
+  const overhead = Buffer.byteLength(wrap(""), "utf8")
+  const make = (totalBytes, unit) => {
+    let content = totalBytes - overhead
+    let command
+    if (unit === "ascii") {
+      command = "a".repeat(content)
+    } else {
+      const han = Math.floor(content / 3)
+      command = "汉".repeat(han) + "a".repeat(content - han * 3)
+    }
+    const text = wrap(command)
+    assert.equal(Buffer.byteLength(text, "utf8"), totalBytes)
+    return { text, command }
+  }
+
+  for (const totalBytes of [262143, 262144, 262145]) {
+    for (const unit of ["ascii", "han"]) {
+      const { text, command } = make(totalBytes, unit)
+      const cuts = [...new Set(Array.from({ length: 9 }, (_, k) => Math.round((text.length * k) / 8)))]
+      for (const cut of [...cuts, null]) {
+        const chunks = cut === null ? [text] : [text.slice(0, cut), text.slice(cut)]
+        const label = `${unit} ${totalBytes} bytes split ${cut}`
+        const { blocks, events } = await replyToChunks(chunks, tools)
+        const calls = blocks.filter((block) => block.type === "tool_use")
+        if (totalBytes <= 262144) {
+          assert.equal(calls.length, 1, label)
+          assert.deepEqual(calls[0].input, { command }, label)
+          assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), "", label)
+          assert.equal(stopOf(events), "tool_use", label)
+        } else {
+          assert.equal(calls.length, 0, label)
+          assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), text, label)
+          assert.equal(stopOf(events), "end_turn", label)
+        }
+      }
+    }
+  }
+  // 262144 UTF-16 code units of Chinese text are far above 256 KiB of bytes.
+  const chinese = wrap("汉".repeat(262144))
+  const chineseResult = await replyToChunks([chinese.slice(0, 1000), chinese.slice(1000)], tools)
+  assert.equal(chineseResult.blocks.filter((block) => block.type === "tool_use").length, 0)
+  assert.equal(chineseResult.blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), chinese)
+  assert.equal(stopOf(chineseResult.events), "end_turn")
+
+  // Oversized but unfinished candidates fall back byte-for-byte too.
+  const openStart = callsTag + `<${bar}DSML${bar} invoke name="bash">` +
+    `<${bar}DSML${bar} parameter name="command" string="true">` + "a".repeat(262145)
+  for (const text of [
+    openStart,
+    openStart + `</${bar}DSML${bar} parameter></${bar}DSML${bar} invoke>`,
+    openStart + `</${bar}DSML${bar} parameter>`,
+  ]) {
+    for (const chunks of [[text], [text.slice(0, 100), text.slice(100)], [text.slice(0, 131072), text.slice(131072)]]) {
+      const { blocks, events } = await replyToChunks(chunks, tools)
+      assert.equal(blocks.filter((block) => block.type === "tool_use").length, 0)
+      assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), text)
+      assert.equal(stopOf(events), "end_turn")
+    }
+  }
+})
+
+test("MCP dedup keeps its decision across every split and with container runs", async () => {
+  const { _internal } = await import("../index.mjs")
+  const bar = "\uff5c"
+  const callsTag = `<${bar}DSML${bar} calls>`
+  const closeCalls = `</${bar}DSML${bar} calls>`
+  const wrap = (command) => callsTag +
+    `<${bar}DSML${bar} invoke name="bash"><${bar}DSML${bar} parameter name="command" string="true">` +
+    `${command}</${bar}DSML${bar} parameter></${bar}DSML${bar} invoke>` + closeCalls
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D = wrap("echo TEST")
+  const replyWithMcp = async (chunks, mcp) => {
+    const queue = chunks.map((text) => ({ type: "text", text }))
+    queue.push({ type: "tool-call", call: { id: "mcp_test", name: mcp.name, args: mcp.args, clientSeen: false } })
+    const session = {
+      sessionId: "test-session",
+      usage: { input: 0, output: 0, reasoning: 0, cacheRead: 0, credits: 0, contextUsed: 0, contextSize: 0 },
+      history: [],
+      async next() { return queue.shift() ?? null },
+      cancel() {},
+    }
+    const turn = {
+      streaming: false,
+      finished: false,
+      bridge: { finishTurn() {}, waitForTools() {}, pool: { release() {} }, retireTurn: async () => {} },
+    }
+    const body = {
+      model: "codebuddy-cli/hy3", stream: true,
+      messages: [{ role: "user", content: "hi" }],
+    }
+    const response = new Response(_internal.anthropicStream(session, turn, body, "msg_test", undefined, tools))
+    const events = parseEvents(await response.text())
+    return { events, blocks: blocksOf(events) }
+  }
+  const cases = [
+    { text: D, mcp: { name: "bash", args: { command: "echo TEST" } }, textOut: "" },
+    { text: "P\n\n" + D, mcp: { name: "bash", args: { command: "echo OTHER" } }, textOut: "P\n\n" + D },
+    { text: "P\n\n" + D + "\n说明", mcp: { name: "bash", args: { command: "echo OTHER" } }, textOut: "P\n\n" + D + "\n说明" },
+    { text: wrap("first") + "\n" + D, mcp: { name: "bash", args: { command: "echo TEST" } }, textOut: wrap("first") + "\n" + D },
+  ]
+  for (const item of cases) {
+    for (let cut = 0; cut <= item.text.length; cut++) {
+      const label = `split ${cut} of ${JSON.stringify(item.text.slice(0, 24))}`
+      const { blocks, events } = await replyWithMcp([item.text.slice(0, cut), item.text.slice(cut)], item.mcp)
+      const calls = blocks.filter((block) => block.type === "tool_use")
+      assert.equal(calls.length, 1, label)
+      assert.equal(calls[0].id, "mcp_test", label)
+      assert.deepEqual(calls[0].input, item.mcp.args, label)
+      assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), item.textOut, label)
+      assert.equal(stopOf(events), "tool_use", label)
+    }
+  }
+})
+
+test("missing parameter close stays text and recovers a following container at every split", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D1 = dsmlWrapBash("first-input")
+  const D2 = dsmlWrapBash("second-input")
+  const D3 = dsmlWrapBash("third-input")
+  const parameterClose = dsmlTagClose("parameter")
+  const malformed = [
+    D1.replace(parameterClose, ""),
+    D1.replace(parameterClose, "</param>"),
+    D1.replace(parameterClose, `</${DSML_BAR}DSML${DSML_BAR} param>`),
+  ]
+  const recoverText = malformed[0] + "\n\n" + D2
+  assert.equal(recoverText.length + 1, 283)
+
+  for (const block of malformed) {
+    // A single malformed block has no later container to borrow from: text only.
+    for (let cut = 0; cut <= block.length; cut++) {
+      const label = `single split ${cut}`
+      const { blocks, events } = await replyToChunks([block.slice(0, cut), block.slice(cut)], tools)
+      assert.equal(blocks.filter((entry) => entry.type === "tool_use").length, 0, label)
+      assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), block, label)
+      assert.equal(stopOf(events), "end_turn", label)
+    }
+    // With a following container the bad block keeps its text and the later
+    // container is validated on its own instead of donating its close tag.
+    const text = block + "\n\n" + D2
+    for (let cut = 0; cut <= text.length; cut++) {
+      const label = `recover split ${cut}`
+      const { blocks, events } = await replyToChunks([text.slice(0, cut), text.slice(cut)], tools)
+      const calls = blocks.filter((entry) => entry.type === "tool_use")
+      assert.equal(calls.length, 1, label)
+      assert.equal(calls[0].id.startsWith("toolu_"), true, label)
+      assert.deepEqual(calls[0].input, { command: "second-input" }, label)
+      assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), block, label)
+      assert.equal(stopOf(events), "tool_use", label)
+    }
+  }
+
+  // Multi-fragment delivery of the missing-close combination stays identical.
+  for (const size of [1, 2, 7, 19, 64]) {
+    const text = recoverText
+    const chunks = []
+    for (let i = 0; i < text.length; i += size) chunks.push(text.slice(i, i + size))
+    const { blocks, events } = await replyToChunks(chunks, tools)
+    const calls = blocks.filter((entry) => entry.type === "tool_use")
+    assert.equal(calls.length, 1, `chunk size ${size}`)
+    assert.deepEqual(calls[0].input, { command: "second-input" }, `chunk size ${size}`)
+    assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), malformed[0])
+    assert.equal(stopOf(events), "tool_use")
+  }
+
+  // Trailing prose invalidates the following container too, preserving all text.
+  const prose = malformed[0] + "\n\n" + D2 + "\n说明"
+  for (let cut = 0; cut <= prose.length; cut++) {
+    const { blocks, events } = await replyToChunks([prose.slice(0, cut), prose.slice(cut)], tools)
+    assert.equal(blocks.filter((entry) => entry.type === "tool_use").length, 0)
+    assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), prose)
+    assert.equal(stopOf(events), "end_turn")
+  }
+
+  // Mixed runs of three containers: valid + bad, bad + valid + valid, and a
+  // trailing bad block. Each keeps its own text/call boundary at every split.
+  const mixed = [
+    { text: D1 + "\n\n" + malformed[0] + "\n\n" + D3, inputs: ["third-input"], output: D1 + "\n\n" + malformed[0] },
+    { text: malformed[0] + "\n\n" + D2 + "\n\n" + D3, inputs: ["second-input", "third-input"], output: malformed[0] },
+    { text: malformed[1] + "\n\n" + D2 + "\n\n" + D3, inputs: ["second-input", "third-input"], output: malformed[1] },
+    { text: D1 + "\n\n" + D2 + "\n\n" + malformed[0], inputs: [], output: D1 + "\n\n" + D2 + "\n\n" + malformed[0] },
+  ]
+  for (const item of mixed) {
+    for (let cut = 0; cut <= item.text.length; cut++) {
+      const label = `mixed split ${cut} of ${JSON.stringify(item.inputs)}`
+      const { blocks, events } = await replyToChunks([item.text.slice(0, cut), item.text.slice(cut)], tools)
+      const calls = blocks.filter((entry) => entry.type === "tool_use")
+      assert.deepEqual(calls.map((entry) => entry.input.command), item.inputs, label)
+      assert.equal(new Set(calls.map((entry) => entry.id)).size, calls.length, label)
+      for (const call of calls) assert.match(call.id, /^toolu_[0-9a-f]{24}$/, label)
+      assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), item.output, label)
+      assert.equal(stopOf(events), item.inputs.length ? "tool_use" : "end_turn", label)
+    }
+  }
+  for (const size of [2, 11, 37]) {
+    const text = malformed[0] + "\n\n" + D2 + "\n\n" + D3
+    const chunks = []
+    for (let i = 0; i < text.length; i += size) chunks.push(text.slice(i, i + size))
+    const { blocks } = await replyToChunks(chunks, tools)
+    assert.deepEqual(blocks.filter((entry) => entry.type === "tool_use").map((entry) => entry.input.command), ["second-input", "third-input"])
+    assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), malformed[0])
+  }
+})
+
+test("missing parameter close with prose between containers never borrows values", async () => {
+  const tools = [
+    { name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } },
+    { name: "web_search", inputSchema: { type: "object", properties: { queries: { type: "array" } } } },
+  ]
+  const wrapBash = dsmlWrapBash
+  const wrapWeb = (queries) =>
+    dsmlTagOpen("calls") +
+    dsmlTagOpen('invoke name="web_search"') +
+    dsmlTagOpen('parameter name="queries"') + queries + dsmlTagClose("parameter") +
+    dsmlTagClose("invoke") + dsmlTagClose("calls")
+  const wrapKind = (kind, command) =>
+    `<${DSML_BAR}DSML${DSML_BAR} ${kind}>` +
+    dsmlTagOpen('invoke name="bash"') +
+    dsmlTagOpen('parameter name="command" string="true"') + command + dsmlTagClose("parameter") +
+    dsmlTagClose("invoke") + `</${DSML_BAR}DSML${DSML_BAR} ${kind}>`
+
+  const D1 = wrapBash("first-input")
+  const D2 = wrapBash("second-input")
+  const parameterClose = dsmlTagClose("parameter")
+  const missing = D1.replace(parameterClose, "")
+  const wrongPlain = D1.replace(parameterClose, "</param>")
+  const wrongPrefixed = D1.replace(parameterClose, `</${DSML_BAR}DSML${DSML_BAR} param>`)
+  const noInvokeClose = missing.replace(dsmlTagClose("invoke"), "")
+  const brokenNested = D1.replace(parameterClose,
+    dsmlTagOpen('parameter name="other"') + "fourth-input" + parameterClose)
+  const unknownCall = D2.replace('name="bash"', 'name="other"')
+  const diffKindCall = wrapKind("tool_calls", "second-input")
+  const webCall = wrapWeb('["q"]')
+
+  assert.equal((missing + "\nx\n" + D2).length + 1, 284)
+  assert.equal((missing + "\n说明\n" + D2).length + 1, 285)
+  assert.equal((missing + "\nRetrying.\n\n" + D2).length + 1, 293)
+
+  const check = async (raw, expectedCalls, expectedText, label) => {
+    for (let cut = 0; cut <= raw.length; cut++) {
+      const at = `${label} split ${cut}`
+      const { blocks, events } = await replyToChunks([raw.slice(0, cut), raw.slice(cut)], tools)
+      const calls = blocks.filter((entry) => entry.type === "tool_use")
+      assert.equal(calls.length, expectedCalls.length, at)
+      assert.deepEqual(calls.map((call) => [call.name, call.input]), expectedCalls, at)
+      assert.equal(new Set(calls.map((call) => call.id)).size, calls.length, at)
+      for (const call of calls) assert.match(call.id, /^toolu_[0-9a-f]{24}$/, at)
+      assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), expectedText, at)
+      assert.equal(stopOf(events), expectedCalls.length ? "tool_use" : "end_turn", at)
+    }
+  }
+
+  const prose = [
+    "\n\n",
+    "\nx\n",
+    "\n说明\n",
+    "\nRetrying.\n\n",
+    "\nline one\nline two\n\n继续\n\n",
+  ]
+  for (const block of [missing, wrongPlain, wrongPrefixed, noInvokeClose]) {
+    for (const sep of prose) {
+      const trailing = sep.replace(/[ \t\r\n]+$/, "")
+      await check(block + sep + D2, [["bash", { command: "second-input" }]], block + trailing,
+        `${JSON.stringify(block.slice(-40))} ${JSON.stringify(sep)}`)
+    }
+  }
+  // Different following containers and invalid/unknown following blocks.
+  for (const sep of prose) {
+    const trailing = sep.replace(/[ \t\r\n]+$/, "")
+    await check(missing + sep + webCall, [["web_search", { queries: ["q"] }]], missing + trailing, `web ${JSON.stringify(sep)}`)
+    await check(missing + sep + diffKindCall, [["bash", { command: "second-input" }]], missing + trailing, `kind ${JSON.stringify(sep)}`)
+    await check(missing + sep + unknownCall, [], missing + sep + unknownCall, `unknown ${JSON.stringify(sep)}`)
+  }
+  // Multi-fragment delivery of the retry-prose case.
+  const retry = missing + "\nRetrying.\n\n" + D2
+  for (const size of [1, 2, 3, 5, 7, 11, 13, 17, 23, 31]) {
+    const chunks = []
+    for (let i = 0; i < retry.length; i += size) chunks.push(retry.slice(i, i + size))
+    const { blocks, events } = await replyToChunks(chunks, tools)
+    const calls = blocks.filter((entry) => entry.type === "tool_use")
+    assert.equal(calls.length, 1, `chunk size ${size}`)
+    assert.deepEqual(calls[0].input, { command: "second-input" }, `chunk size ${size}`)
+    assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), missing + "\nRetrying.")
+    assert.equal(stopOf(events), "tool_use")
+  }
+  // Same-container new parameter: ambiguous, so the entire container stays text.
+  await check(brokenNested, [], brokenNested, "nested parameter")
+  await check(brokenNested + "\n说明\n" + D2, [["bash", { command: "second-input" }]],
+    brokenNested + "\n说明", "nested parameter followed")
+  // A merged same-container input has no identifiable split: preserve all text.
+  const merged = missing.replace(dsmlTagClose("calls"), "") + "\n" + D2.replace(dsmlTagOpen("calls"), "")
+  await check(merged, [], merged, "merged same container")
+  // Missing the outer calls close as well: preserve all text when no boundary is provable.
+  const noOuterClose = D1.replace(dsmlTagClose("calls"), "") + "\n说明\n" + D2
+  await check(noOuterClose, [], noOuterClose, "missing outer close")
+  // Plain tags and the short reproduction from the review.
+  const plainBad = '<tool_calls><invoke name="bash"><parameter name="command">a</invoke></tool_calls>'
+  const plainGood = '<tool_calls><invoke name="bash"><parameter name="command">b</parameter></invoke></tool_calls>'
+  const plainRaw = plainBad + "\nx\n" + plainGood
+  assert.equal(plainRaw.length + 1, 178)
+  await check(plainRaw, [["bash", { command: "b" }]], plainBad + "\nx", "plain tags")
+})
+
+test("tag-like literals in parameter values remain valid calls", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D2 = dsmlWrapBash("second-input")
+  const literals = [
+    "literal </calls><tool_calls> example",
+    'literal </invoke><invoke name="bash"> example',
+    "literal </calls><tool_calls></tool_calls> example",
+    "literal <calls><tool_calls> example",
+    `literal </${DSML_BAR}DSML${DSML_BAR} calls><${DSML_BAR}DSML${DSML_BAR} tool_calls> example`,
+    "literal </calls> and </invoke> tag",
+  ]
+  const check = async (raw, expectedInputs, label) => {
+    for (let cut = 0; cut <= raw.length; cut++) {
+      const at = `${label} split ${cut}`
+      const { blocks, events } = await replyToChunks([raw.slice(0, cut), raw.slice(cut)], tools)
+      const calls = blocks.filter((entry) => entry.type === "tool_use")
+      assert.equal(calls.length, expectedInputs.length, at)
+      assert.deepEqual(calls.map((call) => call.input), expectedInputs, at)
+      assert.equal(new Set(calls.map((call) => call.id)).size, calls.length, at)
+      for (const call of calls) assert.match(call.id, /^toolu_[0-9a-f]{24}$/, at)
+      assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), "", at)
+      assert.equal(stopOf(events), "tool_use", at)
+    }
+  }
+  for (const literal of literals) {
+    const single = dsmlWrapBash(literal)
+    await check(single, [{ command: literal }], `single ${literal}`)
+    await check(single + "\n\n" + D2, [{ command: literal }, { command: "second-input" }], `paired ${literal}`)
+  }
+})
+
+test("fake ACP returns malformed block text and only the following call across prose", async (t) => {
+  const tools = [{ name: "bash", description: "run bash", input_schema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D1 = dsmlWrapBash("first-input")
+  const D2 = dsmlWrapBash("second-input")
+  const bad = D1.replace(dsmlTagClose("parameter"), "")
+  const raw = bad + "\nx\n" + D2
+  const prompt = { text: [bad, "\nx\n", D2] }
+  const { dir, launcher } = fakeLaunch({ prompts: [prompt, prompt] })
+  process.env.CODEBUDDY_PATH = launcher
+  const { CodeBuddyCliPlugin } = await import("../index.mjs")
+  const hooks = await CodeBuddyCliPlugin()
+  try {
+    const body = {
+      model: "codebuddy-cli/hy3", max_tokens: 100, stream: true, tools,
+      messages: [{ role: "user", content: "malformed block then retry" }],
+    }
+    const streamed = await ask(hooks, body)
+    assert.equal(streamed.status, 200)
+    const streamedBlocks = blocksOf(streamed.events)
+    const streamedCalls = streamedBlocks.filter((entry) => entry.type === "tool_use")
+    assert.equal(streamedCalls.length, 1)
+    assert.deepEqual(streamedCalls[0].input, { command: "second-input" })
+    assert.equal(streamedBlocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), bad + "\nx")
+    assert.equal(stopOf(streamed.events), "tool_use")
+
+    const nonStreamed = await ask(hooks, { ...body, stream: false })
+    assert.equal(nonStreamed.status, 200)
+    const message = JSON.parse(nonStreamed.text)
+    assert.equal(message.stop_reason, "tool_use")
+    const nonStreamCalls = message.content.filter((entry) => entry.type === "tool_use")
+    assert.equal(nonStreamCalls.length, 1)
+    assert.deepEqual(nonStreamCalls[0].input, { command: "second-input" })
+    assert.equal(message.content.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), bad + "\nx")
+  } finally {
+    await hooks.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("consecutive containers after a newline keep Markdown indentation guards", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D1 = dsmlWrapBash("first-input")
+  const D2 = dsmlWrapBash("second-input")
+  const D3 = dsmlWrapBash("third-input")
+  const guarded = [
+    { text: D1 + "\n\n    " + D2, splits: 306 },
+    { text: D1 + "\n\n\t" + D2, splits: 303 },
+    { text: D1 + "\n\n  \t" + D2, splits: 305 },
+    { text: D1 + "\n    " + D2, splits: 305 },
+  ]
+  for (const item of guarded) {
+    assert.equal(item.text.length + 1, item.splits)
+    for (let cut = 0; cut <= item.text.length; cut++) {
+      const label = `indent split ${cut} of ${JSON.stringify(item.text.slice(D1.length, D1.length + 8))}`
+      const { blocks, events } = await replyToChunks([item.text.slice(0, cut), item.text.slice(cut)], tools)
+      assert.equal(blocks.filter((entry) => entry.type === "tool_use").length, 0, label)
+      assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), item.text, label)
+      assert.equal(stopOf(events), "end_turn", label)
+    }
+  }
+  // Multi-fragment delivery of the tab-indented case also stays text only.
+  for (const size of [1, 2, 5, 13, 41]) {
+    const text = D1 + "\n\n\t" + D2
+    const chunks = []
+    for (let i = 0; i < text.length; i += size) chunks.push(text.slice(i, i + size))
+    const { blocks } = await replyToChunks(chunks, tools)
+    assert.equal(blocks.filter((entry) => entry.type === "tool_use").length, 0, `chunk size ${size}`)
+    assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), text)
+  }
+  // Three columns is not a four-column code block: adjacent containers still convert.
+  const shallow = D1 + "\n\n   " + D2
+  for (let cut = 0; cut <= shallow.length; cut++) {
+    const { blocks } = await replyToChunks([shallow.slice(0, cut), shallow.slice(cut)], tools)
+    const calls = blocks.filter((entry) => entry.type === "tool_use")
+    assert.equal(calls.length, 2, `three-space split ${cut}`)
+    assert.deepEqual(calls.map((entry) => entry.input), [{ command: "first-input" }, { command: "second-input" }])
+    assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), "")
+  }
+  // An indented third container invalidates the whole preceding run as trailing text.
+  const three = D1 + "\n\n" + D2 + "\n\n    " + D3
+  for (let cut = 0; cut <= three.length; cut++) {
+    const { blocks, events } = await replyToChunks([three.slice(0, cut), three.slice(cut)], tools)
+    assert.equal(blocks.filter((entry) => entry.type === "tool_use").length, 0, `three-container split ${cut}`)
+    assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), three)
+    assert.equal(stopOf(events), "end_turn")
+  }
+})
+
+test("literal closing tags with DSML prefix parse alone and before another container", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D2 = dsmlWrapBash("second-input")
+  const literals = [
+    "literal </calls> tag",
+    "literal </invoke> tag",
+    `literal </${DSML_BAR}DSML${DSML_BAR} calls> tag`,
+    `literal </${DSML_BAR}DSML${DSML_BAR} invoke> tag`,
+  ]
+  for (const literal of literals) {
+    const single = dsmlWrapBash(literal)
+    for (let cut = 0; cut <= single.length; cut++) {
+      const label = `single ${literal} split ${cut}`
+      const { blocks, events } = await replyToChunks([single.slice(0, cut), single.slice(cut)], tools)
+      const calls = blocks.filter((entry) => entry.type === "tool_use")
+      assert.equal(calls.length, 1, label)
+      assert.deepEqual(calls[0].input, { command: literal }, label)
+      assert.match(calls[0].id, /^toolu_[0-9a-f]{24}$/, label)
+      assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), "", label)
+      assert.equal(stopOf(events), "tool_use", label)
+    }
+    const both = single + "\n\n" + D2
+    for (let cut = 0; cut <= both.length; cut++) {
+      const label = `paired ${literal} split ${cut}`
+      const { blocks, events } = await replyToChunks([both.slice(0, cut), both.slice(cut)], tools)
+      const calls = blocks.filter((entry) => entry.type === "tool_use")
+      assert.equal(calls.length, 2, label)
+      assert.deepEqual(calls.map((entry) => entry.input), [{ command: literal }, { command: "second-input" }], label)
+      assert.equal(new Set(calls.map((entry) => entry.id)).size, 2, label)
+      for (const call of calls) assert.match(call.id, /^toolu_[0-9a-f]{24}$/, label)
+      assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), "", label)
+      assert.equal(stopOf(events), "tool_use", label)
+    }
+  }
+})
+
+test("literal closing tags and paired containers agree at UTF-8 byte boundaries", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const overhead = Buffer.byteLength(dsmlWrapBash(""), "utf8")
+  const separator = "\n\n"
+  const literalPrefix = "literal </calls> tag:"
+  const secondPrefix = "second-input:"
+  const fill = (bytes) => "汉".repeat(Math.floor(bytes / 3)) + "a".repeat(bytes % 3)
+
+  for (const totalBytes of [262143, 262144, 262145]) {
+    for (const unit of ["ascii", "mixed"]) {
+      const makeContent = (bytes) => unit === "ascii" ? "a".repeat(bytes) : fill(bytes)
+      const rest = totalBytes - overhead * 2 - Buffer.byteLength(separator) -
+        Buffer.byteLength(literalPrefix) - Buffer.byteLength(secondPrefix)
+      assert.ok(rest > 0)
+      const firstExtra = Math.floor(rest / 2)
+      const secondExtra = rest - firstExtra
+      const firstCommand = literalPrefix + makeContent(firstExtra)
+      const secondCommand = secondPrefix + makeContent(secondExtra)
+      const text = dsmlWrapBash(firstCommand) + separator + dsmlWrapBash(secondCommand)
+      assert.equal(Buffer.byteLength(text, "utf8"), totalBytes)
+      const cuts = [...new Set(Array.from({ length: 11 }, (_, index) => Math.round((text.length * index) / 10)))]
+      for (const cut of cuts) {
+        const label = `${unit} ${totalBytes} bytes split ${cut}`
+        const { blocks, events } = await replyToChunks([text.slice(0, cut), text.slice(cut)], tools)
+        const calls = blocks.filter((entry) => entry.type === "tool_use")
+        if (totalBytes <= 262144) {
+          assert.equal(calls.length, 2, label)
+          assert.deepEqual(calls.map((entry) => entry.input), [{ command: firstCommand }, { command: secondCommand }], label)
+          assert.equal(new Set(calls.map((entry) => entry.id)).size, 2, label)
+          assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), "", label)
+          assert.equal(stopOf(events), "tool_use", label)
+        } else {
+          assert.equal(calls.length, 0, label)
+          assert.equal(blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), text, label)
+          assert.equal(stopOf(events), "end_turn", label)
+        }
+      }
+    }
+  }
+  // A single over-limit container carrying a literal close tag also stays text.
+  const literalOver = dsmlWrapBash(literalPrefix + "a".repeat(262145))
+  const overResult = await replyToChunks([literalOver.slice(0, 127), literalOver.slice(127)], tools)
+  assert.equal(overResult.blocks.filter((entry) => entry.type === "tool_use").length, 0)
+  assert.equal(overResult.blocks.filter((entry) => entry.type === "text").map((entry) => entry.text).join(""), literalOver)
+})
+
+test("DSML attribute parsing rejects ambiguous names, duplicates and lossy params", async () => {
+  const { parseDsmlToolCalls } = await import("../index.mjs")
+  const tools = [{
+    name: "bash",
+    inputSchema: {
+      type: "object",
+      properties: { command: { type: "string" }, count: { type: "integer" } },
+    },
+  }]
+  const wrap = (attrs, params) =>
+    `<｜DSML｜ calls><｜DSML｜ invoke ${attrs}>${params}</｜DSML｜ invoke></｜DSML｜ calls>`
+  const param = (attrs, value) =>
+    `<｜DSML｜ parameter ${attrs}>${value}</｜DSML｜ parameter>`
+
+  // Another attribute quoting name="bash" must not become the tool name.
+  const decoy = wrap('note=\'example name="bash"\' name="unknown"', param('name="command" string="true"', "pwd"))
+  assert.equal(parseDsmlToolCalls(decoy, tools), null)
+  // Duplicate attributes and duplicate parameter names are ambiguous.
+  assert.equal(parseDsmlToolCalls(wrap('name="bash" name="bash"', param('name="command" string="true"', "pwd")), tools), null)
+  assert.equal(parseDsmlToolCalls(wrap('name="bash"', param('name="command" string="true"', "a") + param('name="command" string="true"', "b")), tools), null)
+  assert.equal(parseDsmlToolCalls(wrap('name="bash" note="x"', param('name="command" string="true"', "pwd")), tools), null)
+  // A string schema keeps a string even when the model says string="false".
+  const str = parseDsmlToolCalls(wrap('name="bash"', param('name="command" string="false"', "123")), tools)
+  assert.deepEqual(str[0].args, { command: "123" })
+  // Lossy integer conversion and mismatched types fall back instead of calling.
+  assert.equal(parseDsmlToolCalls(wrap('name="bash"', param('name="count" string="false"', "9007199254740993")), tools), null)
+  assert.equal(parseDsmlToolCalls(wrap('name="bash"', param('name="count" string="false"', "1.5")), tools), null)
+  assert.equal(parseDsmlToolCalls(wrap('name="bash"', param('name="count" string="false"', "abc")), tools), null)
+  // End-to-end: a decoy block is emitted verbatim as text, never a tool call.
+  const stored = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  for (const split of [[decoy], [decoy.slice(0, 37), decoy.slice(37)]]) {
+    const { blocks } = await replyToChunks(split, stored)
+    assert.equal(blocks.filter((block) => block.type === "tool_use").length, 0)
+    assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), decoy)
+  }
+})
+
+test("quoted, fenced, trailing or broken DSML stays byte-for-byte text at every split", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D = '<｜DSML｜ calls><｜DSML｜ invoke name="bash"><｜DSML｜ parameter name="command" string="true">echo TEST</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'
+  const examples = [
+    "> " + D,
+    "Example: " + D,
+    "Example: `" + D + "`",
+    "```\n" + D + "\n```",
+    "P\n\n" + D + "\n说明",
+    "P\n\n" + D.replace('name="bash"', 'name="unknown"'),
+    "P\n\n" + D.slice(0, -5),
+  ]
+  for (const text of examples) {
+    for (let cut = 0; cut <= text.length; cut++) {
+      const { blocks, events } = await replyToChunks([text.slice(0, cut), text.slice(cut)], tools)
+      const label = `split ${cut} of ${JSON.stringify(text)}`
+      assert.equal(blocks.filter((block) => block.type === "tool_use").length, 0, label)
+      assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), text, label)
+      assert.equal(stopOf(events), "end_turn", label)
+    }
+  }
+})
+
+test("standalone DSML converts at every split to one tool_use", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D = '<｜DSML｜ calls><｜DSML｜ invoke name="bash"><｜DSML｜ parameter name="command" string="true">echo TEST</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'
+  for (let cut = 0; cut <= D.length; cut++) {
+    const { blocks, events } = await replyToChunks([D.slice(0, cut), D.slice(cut)], tools)
+    const label = `split ${cut}`
+    const calls = blocks.filter((block) => block.type === "tool_use")
+    assert.equal(calls.length, 1, label)
+    assert.match(calls[0].id, /^toolu_[0-9a-f]{24}$/, label)
+    assert.deepEqual(calls[0].input, { command: "echo TEST" }, label)
+    assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), "", label)
+    assert.equal(stopOf(events), "tool_use", label)
+  }
+})
+
+test("split HTML before DSML and whitespace-only leading chunks still convert cleanly", async () => {
+  const tools = [{ name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const D = '<｜DSML｜ calls><｜DSML｜ invoke name="bash"><｜DSML｜ parameter name="command" string="true">pwd</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'
+
+  const html = await replyToChunks(["<", "div>ok</div>\n\n" + D], tools)
+  assert.equal(html.blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), "<div>ok</div>")
+  assert.deepEqual(html.blocks.filter((block) => block.type === "tool_use").map((block) => block.input), [{ command: "pwd" }])
+
+  const blank = await replyToChunks(["\n\n", "  " + D], tools)
+  assert.deepEqual(blank.blocks.map((block) => block.type), ["tool_use"])
+  assert.deepEqual(blank.blocks[0].input, { command: "pwd" })
+})
+
+test("DSML before a real MCP call is dropped only when it is the same call", async (t) => {
+  const D = '<｜DSML｜ calls><｜DSML｜ invoke name="bash"><｜DSML｜ parameter name="command" string="true">echo TEST</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'
+  const tools = [{
+    name: "bash", description: "run bash",
+    input_schema: { type: "object", properties: { command: { type: "string" } } },
+  }]
+  const cases = [
+    {
+      name: "fallback prose survives a different MCP call",
+      prompt: { text: ["P\n\n" + D + "\n说明"], mcpCalls: [{ name: "bash", arguments: { command: "echo OTHER" }, fold: false }] },
+      text: "P\n\n" + D + "\n说明",
+      input: { command: "echo OTHER" },
+    },
+    {
+      name: "an identical DSML and MCP call appear once",
+      prompt: { text: [D], mcpCalls: [{ name: "bash", arguments: { command: "echo TEST" }, fold: false }] },
+      text: "",
+      input: { command: "echo TEST" },
+    },
+    {
+      name: "a different MCP call keeps the DSML as text",
+      prompt: { text: ["P\n\n" + D], mcpCalls: [{ name: "bash", arguments: { command: "echo OTHER" }, fold: false }] },
+      text: "P\n\n" + D,
+      input: { command: "echo OTHER" },
+    },
+  ]
+  for (const item of cases) {
+    const { dir, launcher } = fakeLaunch({ prompts: [item.prompt] })
+    process.env.CODEBUDDY_PATH = launcher
+    const { CodeBuddyCliPlugin } = await import("../index.mjs")
+    const hooks = await CodeBuddyCliPlugin()
+    try {
+      const { status, events } = await ask(hooks, {
+        model: "codebuddy-cli/hy3", max_tokens: 100, stream: true, tools,
+        messages: [{ role: "user", content: item.name }],
+      })
+      assert.equal(status, 200, item.name)
+      const blocks = blocksOf(events)
+      const calls = blocks.filter((block) => block.type === "tool_use")
+      assert.equal(calls.length, 1, item.name)
+      assert.deepEqual(calls[0].input, item.input, item.name)
+      assert.equal(stopOf(events), "tool_use", item.name)
+      assert.equal(blocks.filter((block) => block.type === "text").map((block) => block.text).join(""), item.text, item.name)
+    } finally {
+      await hooks.dispose?.()
+      delete process.env.CODEBUDDY_PATH
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
 })
 
 test("without a thinking request the thought text is sent as the answer", async (t) => {

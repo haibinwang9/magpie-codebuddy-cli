@@ -14,6 +14,10 @@
 // The sign-in is CodeBuddy's own browser flow, the one its CLI and desktop app
 // use: ask for a state, open the page, poll for the token.
 
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+
 const CN_ORIGIN = "https://www.codebuddy.cn"
 const PLUGIN_PATH = "/v2/plugin"
 const FLOW_TTL_MS = 10 * 60 * 1000
@@ -23,6 +27,52 @@ const MAX_BODY = 64 * 1024
 
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value)
 const text = (value) => (typeof value === "string" ? value : "")
+
+// A sign-in origin is a plain HTTPS origin: no userinfo, no path, no
+// downgrade to http. A bad configured value falls back; an explicit
+// constructor value is refused.
+export function normalizeAuthOrigin(value) {
+  const raw = text(value).trim()
+  if (!raw) return ""
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return ""
+    return parsed.origin
+  } catch {
+    return ""
+  }
+}
+
+// The page CodeBuddy's CLI opens when signing in. An enterprise install points
+// at its own endpoint (settings.json `enterpriseEndpoint`), not
+// www.codebuddy.cn, and a token from the wrong origin is rejected by the CLI.
+function configuredOrigin() {
+  const fromEnv = normalizeAuthOrigin(process.env.CODEBUDDY_AUTH_ORIGIN)
+  if (fromEnv) return fromEnv
+  const dirs = [
+    process.env.CODEBUDDY_CONFIG_DIR,
+    path.join(os.homedir(), ".cli"),
+    path.join(os.homedir(), ".codebuddy"),
+  ]
+  for (const dir of dirs) {
+    if (!dir) continue
+    try {
+      const settings = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8"))
+      const origin = normalizeAuthOrigin(settings?.enterpriseEndpoint)
+      if (origin) return origin
+    } catch {
+      // Try the next place.
+    }
+  }
+  return CN_ORIGIN
+}
+
+// The platform the CLI's product config uses ("CLI" for this install; the
+// plugin used to ask for "workbuddy").
+function configuredPlatform() {
+  const fromEnv = text(process.env.CODEBUDDY_AUTH_PLATFORM).trim()
+  return fromEnv || "CLI"
+}
 
 class SignInError extends Error {
   constructor(message) {
@@ -107,11 +157,22 @@ const ok = (payload) => payload?.code === 0 || payload?.code === 200
 export class CodeBuddySignIn {
   #fetch
   #now
+  #origin
+  #platform
   #flows = new Map()
 
-  constructor({ fetch: fetcher = globalThis.fetch, now = Date.now } = {}) {
+  constructor({
+    fetch: fetcher = globalThis.fetch,
+    now = Date.now,
+    origin = configuredOrigin(),
+    platform = configuredPlatform(),
+  } = {}) {
+    const verifiedOrigin = normalizeAuthOrigin(origin)
+    if (!verifiedOrigin) throw new SignInError("CodeBuddy sign-in needs an https origin")
     this.#fetch = fetcher
     this.#now = now
+    this.#origin = verifiedOrigin
+    this.#platform = text(platform).trim() || configuredPlatform()
   }
 
   get pending() {
@@ -128,7 +189,7 @@ export class CodeBuddySignIn {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
     timer.unref?.()
-    const url = CN_ORIGIN + PLUGIN_PATH + path
+    const url = this.#origin + PLUGIN_PATH + path
     return (async () => {
       try {
         const response = await this.#fetch(url, {
@@ -158,7 +219,7 @@ export class CodeBuddySignIn {
   /** Begin a sign-in: returns the page to open and the flow's id. */
   async start() {
     this.#prune()
-    const payload = await this.#request("/auth/state?platform=workbuddy", {
+    const payload = await this.#request(`/auth/state?platform=${encodeURIComponent(this.#platform)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: "{}",
@@ -168,18 +229,18 @@ export class CodeBuddySignIn {
     if (!ok(payload) || !state) throw new SignInError("CodeBuddy did not start a sign-in")
     // Only its own sign-in page is opened: a URL from the answer is used only
     // when it is that page.
-    let url = `${CN_ORIGIN}/login?state=${encodeURIComponent(state)}`
+    let url = `${this.#origin}/login?platform=${encodeURIComponent(this.#platform)}&state=${encodeURIComponent(state)}`
     const offered = text(data?.authUrl) || text(data?.auth_url) || text(data?.url)
     if (offered) {
       try {
         const parsed = new URL(offered)
-        if (parsed.origin === CN_ORIGIN && parsed.protocol === "https:") url = parsed.href
+        if (parsed.origin === this.#origin && parsed.protocol === "https:") url = parsed.href
       } catch {
         // Keep CodeBuddy's own page.
       }
     }
-    this.#flows.set(state, { expires: this.#now() + FLOW_TTL_MS })
-    return { url, state, expiresIn: Math.floor(FLOW_TTL_MS / 1000), interval: POLL_INTERVAL_S }
+    this.#flows.set(state, { expires: this.#now() + FLOW_TTL_MS, origin: this.#origin })
+    return { url, state, origin: this.#origin, expiresIn: Math.floor(FLOW_TTL_MS / 1000), interval: POLL_INTERVAL_S }
   }
 
   /**
@@ -226,7 +287,7 @@ export class CodeBuddySignIn {
       // The token is what matters; a name is only how Magpie shows the account.
     }
     this.#flows.delete(state)
-    return { token, identity }
+    return { token, identity, origin: flow.origin }
   }
 
   cancel(state) {

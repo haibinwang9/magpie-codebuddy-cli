@@ -26,7 +26,7 @@ import {
   codebuddyLaunchArgs,
   findCodebuddy,
 } from "./platform.mjs"
-import { CodeBuddySignIn, POLL_INTERVAL_S, SignInError, tokenIdentity, validToken } from "./accounts.mjs"
+import { CodeBuddySignIn, POLL_INTERVAL_S, SignInError, normalizeAuthOrigin, tokenIdentity, validToken } from "./accounts.mjs"
 import { SessionPool } from "./session-pool.mjs"
 import { creditUsage } from "./credits.mjs"
 import {
@@ -392,6 +392,29 @@ function accountKeyOf(token) {
 }
 
 /** A token as the account it belongs to: who, and when it stops working. */
+// The sign-in origin Magpie stored with this account's credential. It is bound
+// to the account, never inferred from the current global configuration, and an
+// invalid or conflicting value means the origin cannot be confirmed.
+function credentialOrigin(auth) {
+  const candidates = [
+    auth?.origin,
+    auth?.authOrigin,
+    auth?.signInOrigin,
+    auth?.metadata?.origin,
+    auth?.metadata?.authOrigin,
+    auth?.metadata?.signInOrigin,
+  ]
+  let found = ""
+  for (const value of candidates) {
+    if (value === undefined || value === null || value === "") continue
+    const origin = normalizeAuthOrigin(value)
+    if (!origin) return ""
+    if (found && found !== origin) return ""
+    found = origin
+  }
+  return found
+}
+
 export function accountOf(token) {
   const identity = tokenIdentity(token)
   return {
@@ -579,18 +602,34 @@ function sseEvent(event, data) {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 }
 
-// DeepSeek on CodeBuddy CLI streams function calls as DSML markup in the text
-// channel (e.g. `<｜DSML｜ calls>` / `<｜DSML｜ invoke name="Bash">`). Magpie's
-// gateway turns that markup into tool_use blocks. The model puts a blank line
-// (`\n\n`) before the markup; if that blank text is forwarded as its own text
-// block, it survives the gateway's DSML extraction and breaks the client's
-// grouping of thought and tool call.
+// DeepSeek on CodeBuddy CLI often streams function calls as DSML markup in the
+// text channel (e.g. `<｜｜DSML｜｜ calls>` / `<｜｜DSML｜｜ invoke name="Bash">`).
+// If left as text, Magpie's gateway parses it into synthetic `call_text_%d`
+// tool_use blocks whose counter resets to 1 whenever Magpie restarts. In Orca,
+// Pi tool items are keyed by `tool:${toolCallId}`, so colliding `call_text_%d`
+// IDs are dropped as already-settled items and disappear from the chat.
+// Parse well-formed DSML blocks here and emit structured `tool_use` blocks with
+// globally unique `toolu_*` IDs (dropping the blank line before DSML too).
 const DSML_START = /^<\s*[|｜][|\s｜]*DSML/i
 const DSML_TAG = /^<\s*(?:tool_calls?|function_calls?|invoke\b|parameter\b)/i
 const DSML_WORDS = ["dsml", "tool_call", "tool_calls", "function_call", "function_calls", "invoke", "parameter"]
+const DSML_OPEN_RE = /^<\s*(?:[|｜][|\s｜]*DSML[|\s｜]*(calls|function_calls|tool_calls)|(function_calls|tool_calls))\s*>/i
+const DSML_ATTR_TEXT = String.raw`((?:[^>"']|"[^"]*"|'[^']*')*)`
+// The DSML hold/parse limit is 256 KiB of UTF-8 text (262144 bytes), not
+// 262144 UTF-16 code units. UTF-8 length is always at least the UTF-16 length
+// and at most three times it, so most checks avoid encoding the whole string.
+const DSML_MAX_BYTES = 256 * 1024
+
+function dsmlSizeWithin(text, max = DSML_MAX_BYTES) {
+  if (text.length > max) return false
+  if (text.length * 3 <= max) return true
+  return Buffer.byteLength(text, "utf8") <= max
+}
+
 function isDsmlStart(text) {
   return !text.startsWith("<") ? false : DSML_START.test(text) || DSML_TAG.test(text)
 }
+
 function couldBeDsmlPrefix(text) {
   if (!text.startsWith("<")) return false
   if (DSML_START.test(text) || DSML_TAG.test(text)) return "complete"
@@ -602,6 +641,366 @@ function couldBeDsmlPrefix(text) {
   return DSML_WORDS.some((t) => t.startsWith(word)) ? "partial" : false
 }
 
+const dsmlTagPatterns = new Map()
+
+function dsmlTagPatternsFor(tag) {
+  let cached = dsmlTagPatterns.get(tag)
+  if (cached) return cached
+  const safe = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const prefix = String.raw`[|｜][|\s｜]*DSML[|\s｜]*`
+  cached = {
+    open: new RegExp(String.raw`^<\s*(?:${prefix})?${safe}(?=\s)${DSML_ATTR_TEXT}>`, "i"),
+    openSearch: new RegExp(String.raw`<\s*(?:${prefix})?${safe}(?=\s)${DSML_ATTR_TEXT}>`, "gi"),
+    closeAt: new RegExp(String.raw`^<\/\s*(?:${prefix}${safe}|${safe})\s*>`, "i"),
+    closeAny: new RegExp(String.raw`<\/\s*(?:${prefix}${safe}|${safe})\s*>`, "i"),
+    closeSearch: new RegExp(String.raw`<\/\s*(?:${prefix}${safe}|${safe})\s*>`, "gi"),
+  }
+  dsmlTagPatterns.set(tag, cached)
+  return cached
+}
+
+function skipDsmlWhitespace(source, pos) {
+  while (pos < source.length && /\s/.test(source[pos])) pos++
+  return pos
+}
+
+function matchDsmlOpenTagAt(source, pos, tag) {
+  return dsmlTagPatternsFor(tag).open.exec(source.slice(pos))
+}
+
+function dsmlCloseTagLengthAt(source, pos, tag) {
+  const match = dsmlTagPatternsFor(tag).closeAt.exec(source.slice(pos))
+  return match ? match[0].length : 0
+}
+
+function findDsmlCloseTag(source, pos, tag) {
+  const match = dsmlTagPatternsFor(tag).closeAny.exec(source.slice(pos))
+  return match ? { index: match.index, end: match[0].length } : null
+}
+
+function findNextDsmlOpen(source, start, limit, tag) {
+  const search = dsmlTagPatternsFor(tag).openSearch
+  search.lastIndex = start
+  const match = search.exec(source)
+  search.lastIndex = 0
+  return match && match.index < limit ? match.index : -1
+}
+
+function findNextDsmlClose(source, start, limit, tag) {
+  const search = dsmlTagPatternsFor(tag).closeSearch
+  search.lastIndex = start
+  const match = search.exec(source)
+  search.lastIndex = 0
+  return match && match.index < limit ? match.index : -1
+}
+
+// Locate the close tag of an open parameter without letting it borrow a later
+// structural open tag. Literal container/close tags stay text in the value,
+// but a new invoke or parameter open before the candidate close means the
+// candidate crossed into another call or container. The conflict boundary is
+// the nearest enclosing close before that new structure, or the next enclosing
+// close after it when the malformed parameter never closed its own container.
+function findDsmlParamBoundary(source, start, openKind) {
+  const closeParam = findDsmlCloseTag(source, start, "parameter")
+  const limit = closeParam ? start + closeParam.index : source.length
+  const paramOpen = findNextDsmlOpen(source, start, limit, "parameter")
+  let nestedOpen = paramOpen
+  if (nestedOpen < 0) {
+    const invokeOpen = findNextDsmlOpen(source, start, limit, "invoke")
+    // A lone tag-shaped literal such as `<invoke name="bash"> example` is not
+    // a new call; require a completed invoke structure before treating it as
+    // a structural boundary.
+    if (invokeOpen >= 0 && findNextDsmlClose(source, invokeOpen, limit, "invoke") >= 0) {
+      nestedOpen = invokeOpen
+    }
+  }
+  const outer = dsmlTagPatternsFor(openKind).closeSearch
+  if (nestedOpen < 0) {
+    if (!closeParam) return null
+    return { close: closeParam, conflict: false, conflictEnd: 0 }
+  }
+  outer.lastIndex = start
+  let match
+  let before = 0
+  let after = 0
+  while ((match = outer.exec(source))) {
+    const outerEnd = match.index + match[0].length
+    if (match.index < nestedOpen) {
+      before = outerEnd
+    } else {
+      after = outerEnd
+      break
+    }
+  }
+  outer.lastIndex = 0
+  return { close: closeParam, conflict: true, conflictEnd: before || after }
+}
+
+function trailingIndentColumns(separator) {
+  const newline = Math.max(separator.lastIndexOf("\n"), separator.lastIndexOf("\r"))
+  if (newline < 0) return 0
+  let columns = 0
+  for (let i = newline + 1; i < separator.length; i++) {
+    const ch = separator[i]
+    if (ch === " ") columns += 1
+    else if (ch === "\t") columns += 4 - (columns % 4)
+  }
+  return columns
+}
+
+// Parse a tag's attributes one quoted value at a time. A regex looking for
+// `name="..."` inside the whole tag text is fooled by another attribute whose
+// value quotes a second attribute; consuming quotes avoids that ambiguity.
+function parseDsmlAttributes(attrText) {
+  const attrs = new Map()
+  const len = attrText.length
+  const isSpace = (ch) => ch === " " || ch === "\t" || ch === "\r" || ch === "\n"
+  let i = 0
+  while (i < len) {
+    while (i < len && isSpace(attrText[i])) i++
+    if (i >= len) break
+    const nameStart = i
+    if (!/[A-Za-z_]/.test(attrText[i])) return null
+    i++
+    while (i < len && /[A-Za-z0-9_.:-]/.test(attrText[i])) i++
+    const name = attrText.slice(nameStart, i).toLowerCase()
+    while (i < len && isSpace(attrText[i])) i++
+    if (attrText[i] !== "=") return null
+    i++
+    while (i < len && isSpace(attrText[i])) i++
+    const quote = attrText[i]
+    if (quote !== '"' && quote !== "'") return null
+    i++
+    const valueStart = i
+    while (i < len && attrText[i] !== quote) i++
+    if (i >= len) return null
+    const value = attrText.slice(valueStart, i)
+    i++
+    if (attrs.has(name)) return null
+    attrs.set(name, value)
+    if (i < len && !isSpace(attrText[i])) return null
+  }
+  return attrs
+}
+
+function resolveDeclaredTool(name, tools) {
+  const exact = tools.find((tool) => tool?.name === name)
+  if (exact) return exact
+  const lower = name.toLowerCase()
+  const matches = tools.filter((tool) => typeof tool?.name === "string" && tool.name.toLowerCase() === lower)
+  return matches.length === 1 ? matches[0] : null
+}
+
+const DSML_NUMBER_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/
+
+function parseDsmlParamValue(raw, stringFlag, schemaProp) {
+  if (stringFlag === "true") return { ok: true, value: raw }
+  const schemaType = schemaProp?.type
+  const trimmed = raw.trim()
+  if (schemaType === "string") return { ok: true, value: raw }
+  if (!trimmed) return { ok: true, value: raw }
+  if (schemaType === "boolean") {
+    if (trimmed === "true") return { ok: true, value: true }
+    if (trimmed === "false") return { ok: true, value: false }
+    return { ok: false }
+  }
+  if (schemaType === "number" || schemaType === "integer") {
+    if (!DSML_NUMBER_RE.test(trimmed)) return { ok: false }
+    const n = Number(trimmed)
+    if (!Number.isFinite(n)) return { ok: false }
+    if (schemaType === "integer" && !Number.isInteger(n)) return { ok: false }
+    if (Number.isInteger(n) && Math.abs(n) > Number.MAX_SAFE_INTEGER) return { ok: false }
+    return { ok: true, value: n }
+  }
+  if (schemaType === "array" || schemaType === "object") {
+    try {
+      const value = JSON.parse(trimmed)
+      if (schemaType === "array" ? !Array.isArray(value) : value === null || typeof value !== "object" || Array.isArray(value)) {
+        return { ok: false }
+      }
+      return { ok: true, value }
+    } catch {
+      return { ok: false }
+    }
+  }
+  if (stringFlag === "false" || schemaType === undefined) {
+    if (trimmed === "true") return { ok: true, value: true }
+    if (trimmed === "false") return { ok: true, value: false }
+    if (trimmed === "null") return { ok: true, value: null }
+    if (DSML_NUMBER_RE.test(trimmed)) {
+      const n = Number(trimmed)
+      if (Number.isFinite(n) && (!Number.isInteger(n) || Math.abs(n) <= Number.MAX_SAFE_INTEGER)) {
+        return { ok: true, value: n }
+      }
+    }
+    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+      try {
+        return { ok: true, value: JSON.parse(trimmed) }
+      } catch {
+        return { ok: true, value: raw }
+      }
+    }
+  }
+  return { ok: true, value: raw }
+}
+
+function parseDsmlContainerAt(source, pos, tools) {
+  const openMatch = DSML_OPEN_RE.exec(source.slice(pos))
+  if (!openMatch) return null
+  const openKind = (openMatch[1] ?? openMatch[2] ?? "").toLowerCase()
+  if (!openKind) return null
+  let cursor = pos + openMatch[0].length
+  const calls = []
+  for (;;) {
+    cursor = skipDsmlWhitespace(source, cursor)
+    if (cursor >= source.length) return null
+    const closeLen = dsmlCloseTagLengthAt(source, cursor, openKind)
+    if (closeLen) {
+      cursor += closeLen
+      return calls.length ? { calls, end: cursor } : null
+    }
+    const invokeMatch = matchDsmlOpenTagAt(source, cursor, "invoke")
+    if (!invokeMatch) return null
+    const invokeAttrs = parseDsmlAttributes(invokeMatch[1])
+    if (!invokeAttrs || invokeAttrs.size !== 1 || !invokeAttrs.has("name")) return null
+    const rawName = invokeAttrs.get("name")
+    const tool = rawName ? resolveDeclaredTool(rawName, tools) : null
+    if (!tool) return null
+    cursor += invokeMatch[0].length
+
+    const args = {}
+    for (;;) {
+      cursor = skipDsmlWhitespace(source, cursor)
+      if (cursor >= source.length) return null
+      const invokeClose = dsmlCloseTagLengthAt(source, cursor, "invoke")
+      if (invokeClose) {
+        cursor += invokeClose
+        break
+      }
+      const paramMatch = matchDsmlOpenTagAt(source, cursor, "parameter")
+      if (!paramMatch) return null
+      const paramAttrs = parseDsmlAttributes(paramMatch[1])
+      if (!paramAttrs) return null
+      for (const key of paramAttrs.keys()) {
+        if (key !== "name" && key !== "string") return null
+      }
+      const paramName = paramAttrs.get("name")
+      if (!paramName || Object.hasOwn(args, paramName)) return null
+      const stringFlag = paramAttrs.has("string") ? paramAttrs.get("string").toLowerCase() : null
+      if (stringFlag !== null && stringFlag !== "true" && stringFlag !== "false") return null
+      cursor += paramMatch[0].length
+      const paramBoundary = findDsmlParamBoundary(source, cursor, openKind)
+      if (!paramBoundary || paramBoundary.conflict) return null
+      const closeParam = paramBoundary.close
+      const rawValue = source.slice(cursor, cursor + closeParam.index)
+      cursor += closeParam.index + closeParam.end
+      const schemaProp = tool.inputSchema?.properties?.[paramName]
+      const converted = parseDsmlParamValue(rawValue, stringFlag, schemaProp)
+      if (!converted.ok) return null
+      args[paramName] = converted.value
+    }
+    calls.push({ id: toolCallId(), name: tool.name, args })
+  }
+}
+
+// Parse one or more whitespace-separated DSML containers. Every container
+// must be complete and valid, and no non-whitespace text may follow; otherwise
+// the whole candidate falls back to text.
+export function parseDsmlToolCalls(text, tools) {
+  if (typeof text !== "string" || !Array.isArray(tools) || !tools.length) return null
+  const source = text.trim()
+  if (!source) return null
+  const calls = []
+  let pos = 0
+  while (pos < source.length) {
+    const parsed = parseDsmlContainerAt(source, pos, tools)
+    if (!parsed) return null
+    calls.push(...parsed.calls)
+    pos = skipDsmlWhitespace(source, parsed.end)
+  }
+  return calls.length ? calls : null
+}
+
+function dsmlRestInfo(rest) {
+  if (!rest.startsWith("<")) return null
+  const openMatch = DSML_OPEN_RE.exec(rest)
+  if (openMatch) {
+    return {
+      kind: "container",
+      openKind: (openMatch[1] ?? openMatch[2] ?? "").toLowerCase(),
+      openLen: openMatch[0].length,
+    }
+  }
+  if (isDsmlStart(rest)) return rest.includes(">") ? null : { kind: "partial" }
+  if (couldBeDsmlPrefix(rest) === "partial") return { kind: "partial" }
+  return null
+}
+
+function findClosedMalformedEnd(rest, pos, openKind) {
+  const close = findDsmlCloseTag(rest, pos, openKind)
+  if (!close) return null
+  return { end: pos + close.index + close.end, valid: false }
+}
+
+// Find a container's own closing tag. A structurally valid container returns
+// its strict end; a closed but malformed candidate still gets an explicit end
+// so scanning can resume with the text after it. Only truly unfinished input
+// returns null.
+function findDsmlCloseEnd(rest, openKind, openLen) {
+  let pos = openLen
+  for (;;) {
+    pos = skipDsmlWhitespace(rest, pos)
+    if (pos >= rest.length) return null
+    const closeLen = dsmlCloseTagLengthAt(rest, pos, openKind)
+    if (closeLen) return { end: pos + closeLen, valid: true }
+    const invokeMatch = matchDsmlOpenTagAt(rest, pos, "invoke")
+    if (!invokeMatch) return findClosedMalformedEnd(rest, pos, openKind)
+    pos += invokeMatch[0].length
+    for (;;) {
+      pos = skipDsmlWhitespace(rest, pos)
+      if (pos >= rest.length) return null
+      const invokeClose = dsmlCloseTagLengthAt(rest, pos, "invoke")
+      if (invokeClose) {
+        pos += invokeClose
+        break
+      }
+      const paramMatch = matchDsmlOpenTagAt(rest, pos, "parameter")
+      if (!paramMatch) return findClosedMalformedEnd(rest, pos, openKind)
+      pos += paramMatch[0].length
+      const paramBoundary = findDsmlParamBoundary(rest, pos, openKind)
+      // A literal `</calls>` may still arrive inside the open parameter value,
+      // so without its close tag we cannot call this candidate malformed yet.
+      if (!paramBoundary) return null
+      if (paramBoundary.conflict) {
+        return paramBoundary.conflictEnd ? { end: paramBoundary.conflictEnd, valid: false } : null
+      }
+      pos += paramBoundary.close.index + paramBoundary.close.end
+    }
+  }
+}
+
+function readDsmlContainer(buffer, pos, tools) {
+  const rest = buffer.slice(pos)
+  const info = dsmlRestInfo(rest)
+  if (!info) return { status: "none" }
+  if (info.kind === "partial") return { status: "incomplete" }
+  const closed = findDsmlCloseEnd(rest, info.openKind, info.openLen)
+  if (!closed) return { status: "incomplete" }
+  const end = pos + closed.end
+  const candidate = rest.slice(0, closed.end)
+  const calls = closed.valid && dsmlSizeWithin(candidate) ? parseDsmlToolCalls(candidate, tools) : null
+  if (!calls || !calls.length) return { status: "invalid", end }
+  return { status: "valid", calls, end }
+}
+
+function safeNormalizeTools(body) {
+  try {
+    return normalizeTools(body)
+  } catch {
+    return []
+  }
+}
+
 /**
  * One Anthropic streaming response for one turn.
  *
@@ -609,7 +1008,88 @@ function couldBeDsmlPrefix(text) {
  * when the prompt finished. A tool call does not finish the turn: the same
  * session keeps its prompt request open, and the next HTTP request continues it.
  */
-function anthropicStream(session, turn, body, msgId, signal) {
+function createTextState() {
+  return { atLineStart: true, indentColumns: 0, fence: null, inlineTicks: 0, line: "" }
+}
+
+function cloneTextState(state) {
+  return {
+    atLineStart: state.atLineStart,
+    indentColumns: state.indentColumns,
+    fence: state.fence ? { ch: state.fence.ch, len: state.fence.len } : null,
+    inlineTicks: state.inlineTicks,
+    line: state.line,
+  }
+}
+
+function finalizeTextLine(state) {
+  const line = state.line.endsWith("\r") ? state.line.slice(0, -1) : state.line
+  state.line = ""
+  if (state.fence) {
+    const match = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)
+    if (match && match[1][0] === state.fence.ch && match[1].length >= state.fence.len) {
+      state.fence = null
+      state.inlineTicks = 0
+    }
+    return
+  }
+  const opening = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+  if (opening && (opening[1][0] === "~" || !opening[2].includes("`"))) {
+    state.fence = { ch: opening[1][0], len: opening[1].length }
+    state.inlineTicks = 0
+    return
+  }
+  let ticks = state.inlineTicks
+  for (const run of line.matchAll(/`+/g)) {
+    const count = run[0].length
+    if (ticks === 0) ticks = count
+    else if (ticks === count) ticks = 0
+  }
+  state.inlineTicks = ticks
+}
+
+function advanceTextChar(state, ch) {
+  if (ch === "\n" || ch === "\r") {
+    finalizeTextLine(state)
+    state.atLineStart = true
+    state.indentColumns = 0
+    return
+  }
+  if (ch === " " || ch === "\t") {
+    if (state.atLineStart) {
+      state.indentColumns += ch === "\t" ? 4 - (state.indentColumns % 4) : 1
+    }
+    state.line += ch
+    return
+  }
+  state.line += ch
+  state.atLineStart = false
+}
+
+function advanceTextState(state, text) {
+  for (const ch of text) advanceTextChar(state, ch)
+}
+
+function sameToolValue(a, b) {
+  if (a === b) return true
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+    return a.every((value, index) => sameToolValue(value, b[index]))
+  }
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    const keysA = Object.keys(a)
+    const keysB = Object.keys(b)
+    if (keysA.length !== keysB.length) return false
+    return keysA.every((key) => Object.hasOwn(b, key) && sameToolValue(a[key], b[key]))
+  }
+  return false
+}
+
+function sameToolCall(call, eventCall) {
+  return Boolean(call && eventCall && call.name === eventCall.name && sameToolValue(call.args ?? {}, eventCall.args ?? {}))
+}
+
+function anthropicStream(session, turn, body, msgId, signal, tools = safeNormalizeTools(body)) {
   turn.streaming = true
   const encoder = new TextEncoder()
   const content = []
@@ -620,8 +1100,10 @@ function anthropicStream(session, turn, body, msgId, signal) {
   let abortHandler = null
   let emittedOutput = 0
   let emittedThinking = 0
-  let pendingWhitespace = ""
-  let pendingText = ""
+  let textState = createTextState()
+  let textBuffer = ""
+  let readyDsml = null
+  let emittedVisibleText = false
   const model = body.model
 
   const usage = () =>
@@ -680,6 +1162,31 @@ function anthropicStream(session, turn, body, msgId, signal) {
         })
       }
 
+      const emitText = (value) => {
+        if (!value) return
+        if (/[^ \t\r\n]/.test(value)) emittedVisibleText = true
+        emitDelta("text", value)
+        advanceTextState(textState, value)
+      }
+
+      const emitFallbackText = (value, dropLegacyLead = false) => {
+        if (!value) return
+        let out = value
+        // Before this change, a DSML-looking block with no tools declared had
+        // its leading blank transport line dropped. Keep that one legacy case;
+        // all real fallback text is preserved byte for byte.
+        if (dropLegacyLead && tools.length === 0 && !emittedVisibleText) {
+          const first = out.search(/[^ \t\r\n]/)
+          if (first > 0) {
+            const at = out.indexOf("<", first)
+            if (at >= 0 && /^[ \t\r\n]*$/.test(out.slice(0, at)) && isDsmlStart(out.slice(at))) {
+              out = out.slice(at)
+            }
+          }
+        }
+        emitText(out)
+      }
+
       const emitToolUse = (call) => {
         closeBlock()
         send("content_block_start", {
@@ -695,6 +1202,191 @@ function anthropicStream(session, turn, body, msgId, signal) {
         send("content_block_stop", { type: "content_block_stop", index: blockIndex })
         blockIndex++
         content.push({ type: "tool_use", id: call.id, name: call.name, input: call.args ?? {} })
+      }
+
+      const flushPendingAsText = (dropWhitespaceOnly = true) => {
+        if (!textBuffer) {
+          readyDsml = null
+          return
+        }
+        const value = textBuffer
+        textBuffer = ""
+        readyDsml = null
+        if (dropWhitespaceOnly && !/[^ \t\r\n]/.test(value)) {
+          if (content.length > 0 || open) emitFallbackText(value, true)
+          return
+        }
+        emitFallbackText(value, true)
+      }
+
+      const resolveBeforeMcpToolCall = (call) => {
+        if (!textBuffer) {
+          readyDsml = null
+          return
+        }
+        if (/^[ \t\r\n]*$/.test(textBuffer)) {
+          textBuffer = ""
+          readyDsml = null
+          return
+        }
+        // Only a standalone DSML block that resolves to exactly this same call
+        // is a duplicate representation: drop it. Anything else stays text, so
+        // a different call never deletes prose or a candidate example.
+        if (readyDsml?.calls?.length === 1 && sameToolCall(readyDsml.calls[0], call)) {
+          textBuffer = ""
+          readyDsml = null
+          return
+        }
+        const value = textBuffer
+        textBuffer = ""
+        readyDsml = null
+        emitFallbackText(value, true)
+      }
+
+      const scanText = (final) => {
+        for (;;) {
+          if (!textBuffer) {
+            readyDsml = null
+            return null
+          }
+          const st = cloneTextState(textState)
+          let i = 0
+          let held = null
+          let restart = false
+          while (i < textBuffer.length) {
+            const ch = textBuffer[i]
+            if (ch === "<" && st.atLineStart && st.indentColumns < 4 && !st.fence && st.inlineTicks === 0) {
+              const rest = textBuffer.slice(i)
+              const info = dsmlRestInfo(rest)
+              if (info) {
+                if (info.kind === "partial") {
+                  if (!final && dsmlSizeWithin(rest)) {
+                    held = i
+                    readyDsml = null
+                    break
+                  }
+                  emitFallbackText(textBuffer, true)
+                  textBuffer = ""
+                  readyDsml = null
+                  return null
+                }
+                // Gather a run of whitespace-separated, fully closed containers.
+                // A run is converted only if every container validates; a
+                // malformed closed candidate is emitted as text by itself and
+                // scanning resumes after it.
+                let cursor = i
+                let chainCalls = []
+                let chainEnd = i
+                let failedEnd = null
+                let incomplete = false
+                let validChain = true
+                for (;;) {
+                  const parsed = readDsmlContainer(textBuffer, cursor, tools)
+                  if (parsed.status === "incomplete") {
+                    incomplete = true
+                    break
+                  }
+                  if (parsed.status !== "valid") {
+                    failedEnd = parsed.end ?? chainEnd
+                    validChain = false
+                    break
+                  }
+                  if (!dsmlSizeWithin(textBuffer.slice(i, parsed.end))) {
+                    failedEnd = parsed.end
+                    validChain = false
+                    break
+                  }
+                  chainCalls.push(...parsed.calls)
+                  chainEnd = parsed.end
+                  let next = parsed.end
+                  while (next < textBuffer.length && /\s/.test(textBuffer[next])) next++
+                  if (next >= textBuffer.length) break
+                  const separator = textBuffer.slice(chainEnd, next)
+                  if (/[\r\n]/.test(separator) && trailingIndentColumns(separator) >= 4) {
+                    // A later container indented like a Markdown code block makes
+                    // the whole run trailing text, never a tool call.
+                    failedEnd = chainEnd
+                    validChain = false
+                    break
+                  }
+                  const nextInfo = dsmlRestInfo(textBuffer.slice(next))
+                  if (nextInfo?.kind === "container") {
+                    cursor = next
+                    continue
+                  }
+                  if (nextInfo?.kind === "partial") {
+                    incomplete = true
+                    break
+                  }
+                  // Trailing prose or non-DSML markup invalidates the whole run.
+                  failedEnd = chainEnd
+                  validChain = false
+                  break
+                }
+                if (incomplete) {
+                  if (!final && dsmlSizeWithin(rest)) {
+                    held = i
+                    readyDsml = null
+                    break
+                  }
+                  emitFallbackText(textBuffer, true)
+                  textBuffer = ""
+                  readyDsml = null
+                  return null
+                }
+                if (!validChain) {
+                  const cut = failedEnd
+                  emitFallbackText(textBuffer.slice(0, cut), true)
+                  textBuffer = textBuffer.slice(cut)
+                  readyDsml = null
+                  restart = true
+                  break
+                }
+                if (!final) {
+                  held = i
+                  readyDsml = { calls: chainCalls }
+                  break
+                }
+                const before = textBuffer.slice(0, i)
+                if (/[^ \t\r\n]/.test(before)) emitFallbackText(before)
+                textBuffer = ""
+                readyDsml = null
+                return chainCalls
+              }
+            }
+            advanceTextChar(st, ch)
+            i++
+          }
+          if (restart) continue
+          if (held !== null) {
+            const before = textBuffer.slice(0, held)
+            const safe = before.replace(/[ \t\r\n]+$/, "")
+            const leadWs = before.slice(safe.length)
+            if (safe) emitText(safe)
+            textBuffer = leadWs + textBuffer.slice(held)
+            return null
+          }
+          if (/^[ \t\r\n]*$/.test(textBuffer)) {
+            if (final) {
+              if (emittedVisibleText && textBuffer) emitText(textBuffer)
+              textBuffer = ""
+            }
+            readyDsml = null
+            return null
+          }
+          const trailing = /[ \t\r\n]+$/.exec(textBuffer)
+          if (trailing) {
+            const safe = textBuffer.slice(0, trailing.index)
+            if (safe) emitText(safe)
+            textBuffer = trailing[0]
+            readyDsml = null
+            return null
+          }
+          emitText(textBuffer)
+          textBuffer = ""
+          readyDsml = null
+          return null
+        }
       }
 
       const stop = (stopReason, final) => {
@@ -766,54 +1458,25 @@ function anthropicStream(session, turn, body, msgId, signal) {
             // streams as text, or before a tool-call event. Hold pure-whitespace
             // chunks until real text arrives; drop them when DSML, a tool call
             // or the end of the turn comes first. Whitespace followed by real
-            // prose is flushed so paragraph breaks survive.
+            // prose is flushed so paragraph breaks survive. When tools are
+            // declared, parse a complete standalone DSML block at a logical
+            // line start (outside HTML/code/quote context) and emit structured
+            // tool_use blocks with globally unique toolu_* IDs instead of
+            // letting the gateway assign resetting call_text_%d IDs.
             const chunk = event.text ?? ""
-            if (pendingText) {
-              pendingText += chunk
-              const verdict = couldBeDsmlPrefix(pendingText)
-              if (verdict === "partial") continue
-              if (isDsmlStart(pendingText)) {
-                pendingWhitespace = "" // the blank line before DSML is transport noise
-                emitDelta("text", pendingText)
-              } else {
-                if (pendingWhitespace) {
-                  emitDelta("text", pendingWhitespace)
-                  pendingWhitespace = ""
-                }
-                emitDelta("text", pendingText)
-              }
-              pendingText = ""
-              continue
-            }
-            if (chunk && !chunk.trim()) {
-              pendingWhitespace += chunk
-              continue
-            }
-            if (pendingWhitespace) {
-              const verdict = couldBeDsmlPrefix(chunk)
-              if (verdict === "partial") {
-                pendingText = chunk
-                continue
-              }
-              if (isDsmlStart(chunk)) {
-                pendingWhitespace = ""
-                emitDelta("text", chunk)
-                continue
-              }
-              emitDelta("text", pendingWhitespace)
-              pendingWhitespace = ""
-            }
-            emitDelta("text", chunk)
+            if (!chunk) continue
+            textBuffer += chunk
+            scanText(false)
             continue
           }
           if (event.type === "thinking") {
-            if (pendingText) {
-              emitDelta("text", pendingText)
-              pendingText = ""
-            }
-            if (pendingWhitespace) {
-              if (content.length > 0 || open) emitDelta("text", pendingWhitespace)
-              pendingWhitespace = ""
+            if (textBuffer) {
+              if (/[^ \t\r\n]/.test(textBuffer) || content.length > 0 || open) {
+                flushPendingAsText(true)
+              } else {
+                textBuffer = ""
+                readyDsml = null
+              }
             }
             // CodeBuddy's thought stream, which is what makes the wait visible.
             //
@@ -836,20 +1499,19 @@ function anthropicStream(session, turn, body, msgId, signal) {
               // responses and already-started answers unchanged.
               if (event.text && !open && content.length === 0 && body.stream !== false &&
                   process.env.CODEBUDDY_BRIDGE_THINKING_LEAD === "1") {
-                emitDelta("text", STREAM_THINKING_LEAD)
+                emitText(STREAM_THINKING_LEAD)
                 emittedOutput -= STREAM_THINKING_LEAD.length // not model output
               }
               emitDelta("thinking", event.text)
-            } else emitDelta("text", event.text)
+            } else emitText(event.text)
             continue
           }
           if (event.type === "usage") continue
           if (event.type === "builtin-tool") continue
           if (event.type === "tool-call") {
-            pendingWhitespace = "" // a blank text block before a tool call is transport noise
-            pendingText = ""
             const call = event.call
             if (call.clientSeen) continue
+            resolveBeforeMcpToolCall(call)
             call.clientSeen = true
             emitToolUse(call)
             // The response ends while the prompt waits for a tool result. The
@@ -861,11 +1523,20 @@ function anthropicStream(session, turn, body, msgId, signal) {
             return
           }
           if (event.type === "turn-end") {
-            if (pendingText) {
-              emitDelta("text", pendingText)
-              pendingText = ""
+            const calls = scanText(true)
+            if (textBuffer) {
+              const rest = textBuffer
+              textBuffer = ""
+              readyDsml = null
+              if (/[^ \t\r\n]/.test(rest)) emitFallbackText(rest, true)
             }
-            pendingWhitespace = ""
+            if (calls?.length) {
+              for (const call of calls) emitToolUse(call)
+              stop("tool_use", true)
+              detach()
+              controller.close()
+              return
+            }
             const stopReason = STOP_REASON_MAP[event.stopReason] ?? "end_turn"
             stop(stopReason, true)
             detach()
@@ -873,8 +1544,8 @@ function anthropicStream(session, turn, body, msgId, signal) {
             return
           }
           if (event.type === "turn-error") {
-            pendingText = ""
-            pendingWhitespace = ""
+            textBuffer = ""
+            readyDsml = null
             closeBlock()
             send("error", {
               type: "error",
@@ -1176,7 +1847,7 @@ async function handleMessages(body, signal, bridge, authToken) {
     if (!ok) return jsonError(409, "this tool result does not match the active CodeBuddy turn")
     live.busy = true
     live.history = [...history, lastMessage]
-    return new Response(anthropicStream(live, live.turn, normalized, msgId, signal), {
+    return new Response(anthropicStream(live, live.turn, normalized, msgId, signal, tools), {
       status: 200,
       headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" },
     })
@@ -1329,7 +2000,7 @@ async function handleMessages(body, signal, bridge, authToken) {
     throw error
   }
 
-  return new Response(anthropicStream(session, session.turn, normalized, msgId, signal), {
+  return new Response(anthropicStream(session, session.turn, normalized, msgId, signal, tools), {
     status: 200,
     headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" },
   })
@@ -1474,6 +2145,10 @@ export const CodeBuddyCliPlugin = async () => {
                   const got = await signIn.poll(started.state)
                   if (got) {
                     const { token, identity } = got
+                    // Bind the verified origin this token was issued by to the
+                    // stored credential. The account, not the current global
+                    // settings, decides where its credential may be used.
+                    const origin = normalizeAuthOrigin(got.origin ?? started.origin)
                     // Magpie stores this as the account's credential. The token
                     // is the account; the id and name are how Magpie tells two
                     // accounts apart and labels them.
@@ -1484,7 +2159,15 @@ export const CodeBuddyCliPlugin = async () => {
                       expires: identity.expires,
                       ...(identity.uid ? { uid: identity.uid } : {}),
                       ...(identity.name ? { accountId: identity.name } : {}),
-                      ...(identity.email ? { metadata: { email: identity.email } } : {}),
+                      ...(origin ? { origin } : {}),
+                      ...(identity.email || origin
+                        ? {
+                            metadata: {
+                              ...(identity.email ? { email: identity.email } : {}),
+                              ...(origin ? { origin } : {}),
+                            },
+                          }
+                        : {}),
                     }
                   }
                   if (Date.now() >= deadline) {
@@ -1519,10 +2202,13 @@ export const CodeBuddyCliPlugin = async () => {
       // back to the machine's login when a configured account lacks credentials.
       async usage(getAuth) {
         try {
-          if (typeof getAuth !== "function") return creditUsage(readToken())
+          if (typeof getAuth !== "function") return creditUsage(readToken(), {})
           const auth = await getAuth()
           const token = validToken(auth?.access ?? auth?.key)
-          return creditUsage(token, { uid: auth?.uid ?? auth?.metadata?.uid })
+          return creditUsage(token, {
+            uid: auth?.uid ?? auth?.metadata?.uid,
+            origin: credentialOrigin(auth),
+          })
         } catch {
           return { error: "无法读取此 CodeBuddy 账号的授权，请重新授权。", signIn: "kept" }
         }
