@@ -117,7 +117,7 @@ function fakeFetch({ state = "state-abc", token: issued, failState = false, neve
 test("a sign-in hands over the page to open", async () => {
   const issued = token({ sub: "u1", nickname: "Ann" })
   const { fetch, calls } = fakeFetch({ token: issued })
-  const signIn = new CodeBuddySignIn({ fetch })
+  const signIn = new CodeBuddySignIn({ fetch, origin: "https://www.codebuddy.cn", platform: "workbuddy" })
   const started = await signIn.start()
   assert.match(started.url, /^https:\/\/www\.codebuddy\.cn\/login\?state=state-abc$/)
   assert.equal(started.state, "state-abc")
@@ -204,7 +204,7 @@ test("a page that is not CodeBuddy's own is never opened", async () => {
     }
     return new Response("{}", { status: 404 })
   }
-  const signIn = new CodeBuddySignIn({ fetch })
+  const signIn = new CodeBuddySignIn({ fetch, origin: "https://www.codebuddy.cn", platform: "workbuddy" })
   const started = await signIn.start()
   assert.match(started.url, /^https:\/\/www\.codebuddy\.cn\//)
 })

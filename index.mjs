@@ -579,18 +579,27 @@ function sseEvent(event, data) {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 }
 
-// DeepSeek on CodeBuddy CLI streams function calls as DSML markup in the text
-// channel (e.g. `<｜DSML｜ calls>` / `<｜DSML｜ invoke name="Bash">`). Magpie's
-// gateway turns that markup into tool_use blocks. The model puts a blank line
-// (`\n\n`) before the markup; if that blank text is forwarded as its own text
-// block, it survives the gateway's DSML extraction and breaks the client's
-// grouping of thought and tool call.
+// DeepSeek on CodeBuddy CLI often streams function calls as DSML markup in the
+// text channel (e.g. `<｜｜DSML｜｜ calls>` / `<｜｜DSML｜｜ invoke name="Bash">`).
+// If left as text, Magpie's gateway parses it into synthetic `call_text_%d`
+// tool_use blocks whose counter resets to 1 whenever Magpie restarts. In Orca,
+// Pi tool items are keyed by `tool:${toolCallId}`, so colliding `call_text_%d`
+// IDs are dropped as already-settled items and disappear from the chat.
+// Parse well-formed DSML blocks here and emit structured `tool_use` blocks with
+// globally unique `toolu_*` IDs (dropping the blank line before DSML too).
 const DSML_START = /^<\s*[|｜][|\s｜]*DSML/i
 const DSML_TAG = /^<\s*(?:tool_calls?|function_calls?|invoke\b|parameter\b)/i
 const DSML_WORDS = ["dsml", "tool_call", "tool_calls", "function_call", "function_calls", "invoke", "parameter"]
+const DSML_OPEN_RE = /^<\s*(?:[|｜][|\s｜]*DSML[|\s｜]*(calls|function_calls|tool_calls)|(function_calls|tool_calls))\s*>/i
+const DSML_CLOSE_RE = /<\/\s*(?:[|｜][|\s｜]*DSML[|\s｜]*(calls|function_calls|tool_calls)|(function_calls|tool_calls))\s*>\s*$/i
+const DSML_INVOKE_RE = /<\s*(?:[|｜][|\s｜]*DSML[|\s｜]*)?invoke\s+([^>]*?)>([\s\S]*?)<\/\s*(?:[|｜][|\s｜]*DSML[|\s｜]*)?invoke\s*>/gi
+const DSML_PARAM_RE = /<\s*(?:[|｜][|\s｜]*DSML[|\s｜]*)?parameter\s+([^>]*?)>([\s\S]*?)<\/\s*(?:[|｜][|\s｜]*DSML[|\s｜]*)?parameter\s*>/gi
+const DSML_MAX_CHARS = 256 * 1024
+
 function isDsmlStart(text) {
   return !text.startsWith("<") ? false : DSML_START.test(text) || DSML_TAG.test(text)
 }
+
 function couldBeDsmlPrefix(text) {
   if (!text.startsWith("<")) return false
   if (DSML_START.test(text) || DSML_TAG.test(text)) return "complete"
@@ -602,6 +611,98 @@ function couldBeDsmlPrefix(text) {
   return DSML_WORDS.some((t) => t.startsWith(word)) ? "partial" : false
 }
 
+function xmlAttr(attrText, name) {
+  const match = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i").exec(attrText)
+  return match ? (match[1] ?? match[2] ?? "") : null
+}
+
+function resolveDeclaredTool(name, tools) {
+  const exact = tools.find((tool) => tool?.name === name)
+  if (exact) return exact
+  const lower = name.toLowerCase()
+  const matches = tools.filter((tool) => typeof tool?.name === "string" && tool.name.toLowerCase() === lower)
+  return matches.length === 1 ? matches[0] : null
+}
+
+function parseDsmlParamValue(raw, stringFlag, schemaProp) {
+  if (stringFlag === "true") return raw
+  const trimmed = raw.trim()
+  if (stringFlag !== "false" && (schemaProp?.type === "string" || !trimmed)) return raw
+  if (trimmed === "true") return true
+  if (trimmed === "false") return false
+  if (trimmed === "null") return null
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+    const n = Number(trimmed)
+    if (Number.isFinite(n)) return n
+  }
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try {
+      return JSON.parse(trimmed)
+    } catch {
+      return raw
+    }
+  }
+  return raw
+}
+
+export function parseDsmlToolCalls(text, tools) {
+  if (typeof text !== "string" || !Array.isArray(tools) || !tools.length) return null
+  const openMatch = DSML_OPEN_RE.exec(text)
+  const closeMatch = DSML_CLOSE_RE.exec(text)
+  if (!openMatch || !closeMatch) return null
+  const openKind = (openMatch[1] ?? openMatch[2] ?? "").toLowerCase()
+  const closeKind = (closeMatch[1] ?? closeMatch[2] ?? "").toLowerCase()
+  if (!openKind || openKind !== closeKind) return null
+
+  const innerStart = openMatch[0].length
+  const innerEnd = closeMatch.index
+  if (innerEnd < innerStart) return null
+  const inner = text.slice(innerStart, innerEnd)
+
+  const calls = []
+  let cursor = 0
+  DSML_INVOKE_RE.lastIndex = 0
+  for (;;) {
+    const invokeMatch = DSML_INVOKE_RE.exec(inner)
+    if (!invokeMatch) break
+    if (inner.slice(cursor, invokeMatch.index).trim()) return null
+    cursor = invokeMatch.index + invokeMatch[0].length
+
+    const rawName = xmlAttr(invokeMatch[1], "name")
+    const tool = rawName ? resolveDeclaredTool(rawName, tools) : null
+    if (!tool) return null
+
+    const body = invokeMatch[2]
+    const args = {}
+    let paramCursor = 0
+    DSML_PARAM_RE.lastIndex = 0
+    for (;;) {
+      const paramMatch = DSML_PARAM_RE.exec(body)
+      if (!paramMatch) break
+      if (body.slice(paramCursor, paramMatch.index).trim()) return null
+      paramCursor = paramMatch.index + paramMatch[0].length
+
+      const paramName = xmlAttr(paramMatch[1], "name")
+      if (!paramName) return null
+      const stringFlag = xmlAttr(paramMatch[1], "string")?.toLowerCase() ?? null
+      const schemaProp = tool.inputSchema?.properties?.[paramName]
+      args[paramName] = parseDsmlParamValue(paramMatch[2], stringFlag, schemaProp)
+    }
+    if (body.slice(paramCursor).trim()) return null
+    calls.push({ id: toolCallId(), name: tool.name, args })
+  }
+  if (inner.slice(cursor).trim() || !calls.length) return null
+  return calls
+}
+
+function safeNormalizeTools(body) {
+  try {
+    return normalizeTools(body)
+  } catch {
+    return []
+  }
+}
+
 /**
  * One Anthropic streaming response for one turn.
  *
@@ -609,7 +710,7 @@ function couldBeDsmlPrefix(text) {
  * when the prompt finished. A tool call does not finish the turn: the same
  * session keeps its prompt request open, and the next HTTP request continues it.
  */
-function anthropicStream(session, turn, body, msgId, signal) {
+function anthropicStream(session, turn, body, msgId, signal, tools = safeNormalizeTools(body)) {
   turn.streaming = true
   const encoder = new TextEncoder()
   const content = []
@@ -622,6 +723,9 @@ function anthropicStream(session, turn, body, msgId, signal) {
   let emittedThinking = 0
   let pendingWhitespace = ""
   let pendingText = ""
+  let atLineStart = true
+  let dsmlMode = false
+  let readyDsmlCalls = null
   const model = body.model
 
   const usage = () =>
@@ -668,8 +772,16 @@ function anthropicStream(session, turn, body, msgId, signal) {
           open = { type, text: "" }
         }
         open.text += value
-        if (type === "text") emittedOutput += value.length
-        else emittedThinking += value.length
+        if (type === "text") {
+          emittedOutput += value.length
+          if (/[\r\n]/.test(value)) {
+            atLineStart = /[\r\n][ \t]*$/.test(value)
+          } else if (value.trim()) {
+            atLineStart = false
+          }
+        } else {
+          emittedThinking += value.length
+        }
         send("content_block_delta", {
           type: "content_block_delta",
           index: blockIndex,
@@ -765,13 +877,54 @@ function anthropicStream(session, turn, body, msgId, signal) {
             // before a tool call: either before the DSML markup the model
             // streams as text, or before a tool-call event. Hold pure-whitespace
             // chunks until real text arrives; drop them when DSML, a tool call
-            // or the end of the turn comes first. Whitespace followed by real
-            // prose is flushed so paragraph breaks survive.
-            const chunk = event.text ?? ""
-            if (pendingText) {
-              pendingText += chunk
+            // or the end of the turn comes first. When tools are declared, also
+            // buffer a complete DSML `<calls>` block until turn-end so we can
+            // emit structured tool_use blocks with globally unique toolu_* IDs
+            // instead of letting the gateway assign resetting call_text_%d IDs.
+            const flushPendingAsText = (extra = "") => {
+              if (pendingWhitespace) {
+                emitDelta("text", pendingWhitespace)
+                pendingWhitespace = ""
+              }
+              if (pendingText) {
+                emitDelta("text", pendingText)
+                pendingText = ""
+              }
+              dsmlMode = false
+              readyDsmlCalls = null
+              if (extra) emitDelta("text", extra)
+            }
+            const processPending = () => {
+              if (dsmlMode) {
+                if (pendingText.length > DSML_MAX_CHARS) {
+                  flushPendingAsText()
+                  return
+                }
+                if (DSML_CLOSE_RE.test(pendingText)) {
+                  const calls = parseDsmlToolCalls(pendingText, tools)
+                  if (calls) {
+                    readyDsmlCalls = calls
+                    dsmlMode = false
+                  } else {
+                    pendingWhitespace = "" // invalid/empty DSML still shouldn't leave a blank line
+                    emitDelta("text", pendingText)
+                    pendingText = ""
+                    dsmlMode = false
+                  }
+                }
+                return
+              }
+              if (tools.length && DSML_OPEN_RE.test(pendingText)) {
+
+                dsmlMode = true
+                processPending()
+                return
+              }
+              if (tools.length && isDsmlStart(pendingText) && !pendingText.includes(">")) {
+                return
+              }
               const verdict = couldBeDsmlPrefix(pendingText)
-              if (verdict === "partial") continue
+              if (verdict === "partial") return
               if (isDsmlStart(pendingText)) {
                 pendingWhitespace = "" // the blank line before DSML is transport noise
                 emitDelta("text", pendingText)
@@ -783,6 +936,20 @@ function anthropicStream(session, turn, body, msgId, signal) {
                 emitDelta("text", pendingText)
               }
               pendingText = ""
+            }
+            const chunk = event.text ?? ""
+
+            if (readyDsmlCalls) {
+              if (!chunk.trim()) {
+                pendingText += chunk
+                continue
+              }
+              flushPendingAsText(chunk)
+              continue
+            }
+            if (pendingText) {
+              pendingText += chunk
+              processPending()
               continue
             }
             if (chunk && !chunk.trim()) {
@@ -790,18 +957,44 @@ function anthropicStream(session, turn, body, msgId, signal) {
               continue
             }
             if (pendingWhitespace) {
-              const verdict = couldBeDsmlPrefix(chunk)
-              if (verdict === "partial") {
+              if (chunk.startsWith("<")) {
                 pendingText = chunk
-                continue
-              }
-              if (isDsmlStart(chunk)) {
-                pendingWhitespace = ""
-                emitDelta("text", chunk)
+                processPending()
                 continue
               }
               emitDelta("text", pendingWhitespace)
               pendingWhitespace = ""
+            }
+            if (tools.length && atLineStart && chunk.startsWith("<") &&
+                (isDsmlStart(chunk) || couldBeDsmlPrefix(chunk))) {
+              pendingText = chunk
+              processPending()
+              continue
+            }
+            if (tools.length && chunk.includes("<")) {
+              let found = null
+              for (let start = chunk.indexOf("<"); start >= 0; start = chunk.indexOf("<", start + 1)) {
+                const lineStart = Math.max(chunk.lastIndexOf("\n", start - 1), chunk.lastIndexOf("\r", start - 1)) + 1
+                const leading = chunk.slice(lineStart, start)
+                if (!/^[ \t\r\n]*$/.test(leading)) continue
+                const rest = chunk.slice(start)
+                if (isDsmlStart(rest) || couldBeDsmlPrefix(rest)) {
+                  found = { wsStart: lineStart, ws: leading, rest }
+                  break
+                }
+              }
+              if (found) {
+
+
+                const rawBefore = chunk.slice(0, found.wsStart)
+                const before = rawBefore.replace(/[\r\n \t]+$/, "")
+                const ws = rawBefore.slice(before.length) + found.ws
+                if (before) emitDelta("text", before)
+                if (ws) pendingWhitespace += ws
+                pendingText = found.rest
+                processPending()
+                continue
+              }
             }
             emitDelta("text", chunk)
             continue
@@ -811,6 +1004,8 @@ function anthropicStream(session, turn, body, msgId, signal) {
               emitDelta("text", pendingText)
               pendingText = ""
             }
+            dsmlMode = false
+            readyDsmlCalls = null
             if (pendingWhitespace) {
               if (content.length > 0 || open) emitDelta("text", pendingWhitespace)
               pendingWhitespace = ""
@@ -848,6 +1043,8 @@ function anthropicStream(session, turn, body, msgId, signal) {
           if (event.type === "tool-call") {
             pendingWhitespace = "" // a blank text block before a tool call is transport noise
             pendingText = ""
+            dsmlMode = false
+            readyDsmlCalls = null
             const call = event.call
             if (call.clientSeen) continue
             call.clientSeen = true
@@ -861,10 +1058,24 @@ function anthropicStream(session, turn, body, msgId, signal) {
             return
           }
           if (event.type === "turn-end") {
+            if (readyDsmlCalls?.length) {
+              pendingWhitespace = ""
+              pendingText = ""
+              dsmlMode = false
+              const calls = readyDsmlCalls
+              readyDsmlCalls = null
+              for (const call of calls) emitToolUse(call)
+              stop("tool_use", true)
+              detach()
+              controller.close()
+              return
+            }
             if (pendingText) {
               emitDelta("text", pendingText)
               pendingText = ""
             }
+            dsmlMode = false
+            readyDsmlCalls = null
             pendingWhitespace = ""
             const stopReason = STOP_REASON_MAP[event.stopReason] ?? "end_turn"
             stop(stopReason, true)
@@ -875,6 +1086,8 @@ function anthropicStream(session, turn, body, msgId, signal) {
           if (event.type === "turn-error") {
             pendingText = ""
             pendingWhitespace = ""
+            dsmlMode = false
+            readyDsmlCalls = null
             closeBlock()
             send("error", {
               type: "error",
@@ -1176,7 +1389,7 @@ async function handleMessages(body, signal, bridge, authToken) {
     if (!ok) return jsonError(409, "this tool result does not match the active CodeBuddy turn")
     live.busy = true
     live.history = [...history, lastMessage]
-    return new Response(anthropicStream(live, live.turn, normalized, msgId, signal), {
+    return new Response(anthropicStream(live, live.turn, normalized, msgId, signal, tools), {
       status: 200,
       headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" },
     })
@@ -1329,7 +1542,7 @@ async function handleMessages(body, signal, bridge, authToken) {
     throw error
   }
 
-  return new Response(anthropicStream(session, session.turn, normalized, msgId, signal), {
+  return new Response(anthropicStream(session, session.turn, normalized, msgId, signal, tools), {
     status: 200,
     headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" },
   })

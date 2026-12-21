@@ -326,6 +326,176 @@ test("a paragraph break inside a normal answer is kept", async (t) => {
   assert.equal(blocksOf(events).filter((block) => block.type === "text").map((block) => block.text).join(""), "first\n\nsecond")
 })
 
+test("streamed DSML tool call becomes tool_use with a unique toolu_ id", async (t) => {
+  const { dir, launcher } = fakeLaunch({
+    prompts: [{
+      thinking: ["need date"],
+      text: [
+        "\n\n",
+        "<", "｜｜DSML｜｜", " calls", ">\n",
+        "<", "｜｜DSML｜｜", " invoke", " name", "=\"", "Bash", "\">\n",
+        "<", "｜｜DSML｜｜", " parameter", " name", "=\"command\" string=\"true\">",
+        "date",
+        "</", "｜｜DSML｜｜", " parameter", ">\n",
+        "<", "｜｜DSML｜｜", " parameter", " name", "=\"description\" string=\"true\">",
+        "Show date",
+        "</", "｜｜DSML｜｜", " parameter", ">\n",
+        "</", "｜｜DSML｜｜", " invoke", ">\n",
+        "</", "｜｜DSML｜｜", " calls", ">",
+      ],
+    }],
+  })
+  process.env.CODEBUDDY_PATH = launcher
+  const { CodeBuddyCliPlugin } = await import("../index.mjs")
+  const hooks = await CodeBuddyCliPlugin()
+  t.after(async () => {
+    await hooks.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const { status, events } = await ask(hooks, {
+    model: "codebuddy-cli/hy3",
+    max_tokens: 100,
+    stream: true,
+    thinking: { type: "enabled", budget_tokens: 1024 },
+    tools: [{ name: "bash", description: "run bash", input_schema: { type: "object", properties: { command: { type: "string" } } } }],
+    messages: [{ role: "user", content: "date?" }],
+  })
+  assert.equal(status, 200)
+  const blocks = blocksOf(events)
+  assert.deepEqual(blocks.map((block) => block.type), ["thinking", "tool_use"])
+  assert.equal(blocks[1].name, "bash")
+  assert.match(blocks[1].id, /^toolu_[0-9a-f]{24}$/)
+  assert.deepEqual(blocks[1].input, { command: "date", description: "Show date" })
+  const stopEvent = events.find((e) => e.type === "message_delta")
+  assert.equal(stopEvent?.delta?.stop_reason, "tool_use")
+})
+
+test("parallel DSML invokes emit distinct toolu_ ids and coerce typed params", async (t) => {
+  const { parseDsmlToolCalls } = await import("../index.mjs")
+  const tools = [
+    { name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } },
+    {
+      name: "web_search",
+      inputSchema: {
+        type: "object",
+        properties: {
+          queries: { type: "array" },
+          numResults: { type: "number" },
+        },
+      },
+    },
+  ]
+  const raw = [
+    "<｜｜DSML｜｜ calls>",
+    '<｜｜DSML｜｜ invoke name="Bash">',
+    '<｜｜DSML｜｜ parameter name="command" string="true">123</｜｜DSML｜｜ parameter>',
+    "</｜｜DSML｜｜ invoke>",
+    '<｜｜DSML｜｜ invoke name="web_search">',
+    '<｜｜DSML｜｜ parameter name="queries">["a","b"]</｜｜DSML｜｜ parameter>',
+    '<｜｜DSML｜｜ parameter name="numResults" string="false">10</｜｜DSML｜｜ parameter>',
+    "</｜｜DSML｜｜ invoke>",
+    "</｜｜DSML｜｜ calls>",
+  ].join("\n")
+  const calls = parseDsmlToolCalls(raw, tools)
+  assert.equal(calls.length, 2)
+  assert.match(calls[0].id, /^toolu_[0-9a-f]{24}$/)
+  assert.match(calls[1].id, /^toolu_[0-9a-f]{24}$/)
+  assert.notEqual(calls[0].id, calls[1].id)
+  assert.equal(calls[0].name, "bash")
+  assert.deepEqual(calls[0].args, { command: "123" })
+  assert.equal(calls[1].name, "web_search")
+  assert.deepEqual(calls[1].args, { queries: ["a", "b"], numResults: 10 })
+  // Undeclared tool must be rejected so prose/unknown names stay as text.
+  assert.equal(parseDsmlToolCalls(raw.replace('name="Bash"', 'name="UnknownTool"'), tools), null)
+  // Empty container must be rejected.
+  assert.equal(parseDsmlToolCalls("<｜DSML｜ calls></｜DSML｜ calls>", tools), null)
+})
+
+test("quoted DSML in prose and DSML followed by trailing prose stay text", async (t) => {
+  const dsml = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="bash">\n<｜DSML｜ parameter name="command" string="true">echo hi</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'
+  const tools = [{ name: "bash", input_schema: { type: "object", properties: { command: { type: "string" } } } }]
+
+  const f1 = fakeLaunch({ prompts: [{ text: ["Example: `", dsml, "`"] }] })
+  process.env.CODEBUDDY_PATH = f1.launcher
+  const { CodeBuddyCliPlugin } = await import("../index.mjs")
+  const h1 = await CodeBuddyCliPlugin()
+  t.after(async () => {
+    await h1.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(f1.dir, { recursive: true, force: true })
+  })
+  const first = await ask(h1, {
+    model: "codebuddy-cli/hy3", max_tokens: 100, stream: true, tools,
+    messages: [{ role: "user", content: "show example 1" }],
+  })
+  assert.equal(first.status, 200)
+  assert.deepEqual(blocksOf(first.events).map((b) => b.type), ["text"])
+  assert.ok(blocksOf(first.events)[0].text.includes(dsml))
+
+  const f2 = fakeLaunch({ prompts: [{ text: ["\n\n", dsml, " is the format."] }] })
+  process.env.CODEBUDDY_PATH = f2.launcher
+  const h2 = await CodeBuddyCliPlugin()
+  t.after(async () => {
+    await h2.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(f2.dir, { recursive: true, force: true })
+  })
+  const second = await ask(h2, {
+    model: "codebuddy-cli/hy3", max_tokens: 100, stream: true, tools,
+    messages: [{ role: "user", content: "show example 2" }],
+  })
+  assert.equal(second.status, 200)
+  assert.deepEqual(blocksOf(second.events).map((b) => b.type), ["text"])
+  assert.ok(blocksOf(second.events)[0].text.includes("is the format."))
+})
+
+test("DSML after newline or HTML in same chunk converts without duplicate ids across turns", async (t) => {
+  const dsml = '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="bash">\n<｜｜DSML｜｜ parameter name="command" string="true">pwd</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'
+  const tools = [{ name: "bash", input_schema: { type: "object", properties: { command: { type: "string" } } } }]
+
+  const f1 = fakeLaunch({ prompts: [{ text: ["Checking.\n", dsml] }] })
+  process.env.CODEBUDDY_PATH = f1.launcher
+  const { CodeBuddyCliPlugin } = await import("../index.mjs")
+  const h1 = await CodeBuddyCliPlugin()
+  t.after(async () => {
+    await h1.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(f1.dir, { recursive: true, force: true })
+  })
+  const r1 = await ask(h1, {
+    model: "codebuddy-cli/hy3", max_tokens: 100, stream: true, tools,
+    messages: [{ role: "user", content: "turn 1" }],
+  })
+
+  const f2 = fakeLaunch({ prompts: [{ text: ["<div>ok</div>\n\n" + dsml] }] })
+  process.env.CODEBUDDY_PATH = f2.launcher
+  const h2 = await CodeBuddyCliPlugin()
+  t.after(async () => {
+    await h2.dispose?.()
+    delete process.env.CODEBUDDY_PATH
+    rmSync(f2.dir, { recursive: true, force: true })
+  })
+  const r2 = await ask(h2, {
+    model: "codebuddy-cli/hy3", max_tokens: 100, stream: true, tools,
+    messages: [{ role: "user", content: "turn 2" }],
+  })
+  const b1 = blocksOf(r1.events)
+  const b2 = blocksOf(r2.events)
+  const t1 = b1.find((b) => b.type === "tool_use")
+  const t2 = b2.find((b) => b.type === "tool_use")
+
+
+  assert.ok(t1 && t2)
+  assert.match(t1.id, /^toolu_[0-9a-f]{24}$/)
+  assert.match(t2.id, /^toolu_[0-9a-f]{24}$/)
+  assert.notEqual(t1.id, t2.id)
+  assert.deepEqual(t1.input, { command: "pwd" })
+  assert.deepEqual(t2.input, { command: "pwd" })
+  assert.equal(b1.filter((b) => b.type === "text").map((b) => b.text).join(""), "Checking.\n")
+  assert.equal(b2.filter((b) => b.type === "text").map((b) => b.text).join(""), "<div>ok</div>")
+})
+
 test("without a thinking request the thought text is sent as the answer", async (t) => {
   // A gateway drops thinking blocks when the client did not ask for thinking, so
   // sending them would leave the client with nothing while the model works.
