@@ -652,6 +652,7 @@ function dsmlTagPatternsFor(tag) {
     open: new RegExp(String.raw`^<\s*(?:${prefix})?${safe}(?=\s)${DSML_ATTR_TEXT}>`, "i"),
     closeAt: new RegExp(String.raw`^<\/\s*(?:${prefix}${safe}|${safe})\s*>`, "i"),
     closeAny: new RegExp(String.raw`<\/\s*(?:${prefix}${safe}|${safe})\s*>`, "i"),
+    closeSearch: new RegExp(String.raw`<\/\s*(?:${prefix}${safe}|${safe})\s*>`, "gi"),
   }
   dsmlTagPatterns.set(tag, cached)
   return cached
@@ -674,6 +675,42 @@ function dsmlCloseTagLengthAt(source, pos, tag) {
 function findDsmlCloseTag(source, pos, tag) {
   const match = dsmlTagPatternsFor(tag).closeAny.exec(source.slice(pos))
   return match ? { index: match.index, end: match[0].length } : null
+}
+
+// Locate the close tag of an open parameter. A literal outer close tag in the
+// value is allowed, but if that outer close is followed by another standalone
+// container before the parameter closes, the parameter cannot borrow that
+// later container's close tag: the candidate ends at its own outer close.
+function findDsmlParamBoundary(source, start, openKind) {
+  const closeParam = findDsmlCloseTag(source, start, "parameter")
+  const limit = closeParam ? start + closeParam.index : source.length
+  const outer = dsmlTagPatternsFor(openKind).closeSearch
+  outer.lastIndex = start
+  let match
+  while ((match = outer.exec(source))) {
+    if (match.index >= limit) break
+    const outerEnd = match.index + match[0].length
+    const next = skipDsmlWhitespace(source, outerEnd)
+    if (next < source.length && DSML_OPEN_RE.test(source.slice(next))) {
+      outer.lastIndex = 0
+      return { close: closeParam, conflictEnd: outerEnd }
+    }
+  }
+  outer.lastIndex = 0
+  if (!closeParam) return null
+  return { close: closeParam, conflictEnd: 0 }
+}
+
+function trailingIndentColumns(separator) {
+  const newline = Math.max(separator.lastIndexOf("\n"), separator.lastIndexOf("\r"))
+  if (newline < 0) return 0
+  let columns = 0
+  for (let i = newline + 1; i < separator.length; i++) {
+    const ch = separator[i]
+    if (ch === " ") columns += 1
+    else if (ch === "\t") columns += 4 - (columns % 4)
+  }
+  return columns
 }
 
 // Parse a tag's attributes one quoted value at a time. A regex looking for
@@ -817,8 +854,9 @@ function parseDsmlContainerAt(source, pos, tools) {
       const stringFlag = paramAttrs.has("string") ? paramAttrs.get("string").toLowerCase() : null
       if (stringFlag !== null && stringFlag !== "true" && stringFlag !== "false") return null
       cursor += paramMatch[0].length
-      const closeParam = findDsmlCloseTag(source, cursor, "parameter")
-      if (!closeParam) return null
+      const paramBoundary = findDsmlParamBoundary(source, cursor, openKind)
+      if (!paramBoundary || paramBoundary.conflictEnd) return null
+      const closeParam = paramBoundary.close
       const rawValue = source.slice(cursor, cursor + closeParam.index)
       cursor += closeParam.index + closeParam.end
       const schemaProp = tool.inputSchema?.properties?.[paramName]
@@ -894,11 +932,12 @@ function findDsmlCloseEnd(rest, openKind, openLen) {
       const paramMatch = matchDsmlOpenTagAt(rest, pos, "parameter")
       if (!paramMatch) return findClosedMalformedEnd(rest, pos, openKind)
       pos += paramMatch[0].length
-      const closeParam = findDsmlCloseTag(rest, pos, "parameter")
+      const paramBoundary = findDsmlParamBoundary(rest, pos, openKind)
       // A literal `</calls>` may still arrive inside the open parameter value,
       // so without its close tag we cannot call this candidate malformed yet.
-      if (!closeParam) return null
-      pos += closeParam.index + closeParam.end
+      if (!paramBoundary) return null
+      if (paramBoundary.conflictEnd) return { end: paramBoundary.conflictEnd, valid: false }
+      pos += paramBoundary.close.index + paramBoundary.close.end
     }
   }
 }
@@ -1225,6 +1264,14 @@ function anthropicStream(session, turn, body, msgId, signal, tools = safeNormali
                   let next = parsed.end
                   while (next < textBuffer.length && /\s/.test(textBuffer[next])) next++
                   if (next >= textBuffer.length) break
+                  const separator = textBuffer.slice(chainEnd, next)
+                  if (/[\r\n]/.test(separator) && trailingIndentColumns(separator) >= 4) {
+                    // A later container indented like a Markdown code block makes
+                    // the whole run trailing text, never a tool call.
+                    failedEnd = chainEnd
+                    validChain = false
+                    break
+                  }
                   const nextInfo = dsmlRestInfo(textBuffer.slice(next))
                   if (nextInfo?.kind === "container") {
                     cursor = next
